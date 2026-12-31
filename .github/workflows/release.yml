@@ -6,6 +6,10 @@ on:
 
 permissions:
   contents: read
+  # Passed down to common.yml; its deploy-pages job checks the ref itself and
+  # deploys nothing from a tag.
+  pages: write
+  id-token: write
 
 concurrency:
   # A tag build is never cancelled: it is the only run that can publish.

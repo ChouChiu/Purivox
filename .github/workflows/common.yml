@@ -9,10 +9,13 @@ on:
 
 permissions:
   contents: read
+  # The deploy-pages job publishes the static site; Pages needs both to deploy.
+  pages: write
+  id-token: write
 
 env:
   CARGO_TERM_COLOR: always
-  NSH_VERSION: "0.8.1"
+  NSH_VERSION: "0.10.1"
 
 defaults:
   run:
@@ -137,6 +140,111 @@ jobs:
           | NSH check | `${{ steps.nsh-check.outcome }}` |
           | NSH build | `${{ steps.nsh-build.outcome }}` |
           | NSH test | `${{ steps.nsh-test.outcome }}` |
+          MARKDOWN
+
+  build-web:
+    name: Package Web
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            clang llvm libasound2-dev libgtk-4-dev pkg-config
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install nsh CLI
+        run: |
+          if ! command -v nsh >/dev/null 2>&1 || [[ "$(nsh --version)" != *"$NSH_VERSION"* ]]; then
+            cargo install nsh-cli --version "$NSH_VERSION" --locked
+          fi
+          nsh --version
+
+      - name: Package NSH Web site
+        id: nsh-package
+        run: |
+          nsh package --target web -o dist/web
+          test -f dist/web/Purivox/index.html
+
+      - name: Upload Web site artifact
+        id: web-artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-bundle-${{ github.run_id }}
+          path: dist/web/Purivox
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Configure Pages
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        uses: actions/configure-pages@v6
+
+      - name: Upload Pages artifact
+        if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist/web/Purivox
+
+      - name: Write summary
+        if: ${{ always() }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
+          ## Web build summary
+
+          | Item | Result |
+          |---|---|
+          | Job | `${{ job.status }}` |
+          | Package | `${{ steps.nsh-package.outcome }}` |
+
+          - Bundle artifact: ${{ steps.web-artifact.outputs.artifact-url || 'Not uploaded' }}
+          MARKDOWN
+
+  deploy-pages:
+    name: Deploy GitHub Pages
+    needs: build-web
+    if: ${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+      - name: Write summary
+        if: ${{ always() }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
+          ## GitHub Pages deployment
+
+          | Item | Result |
+          |---|---|
+          | Job | `${{ job.status }}` |
+          | URL | ${{ steps.deployment.outputs.page_url || 'Not deployed' }} |
           MARKDOWN
 
   build-linux:
