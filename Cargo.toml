@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/purivox-dsp",
+    "crates/purivox-cli",
+]
+exclude = [
+    "ext/purivox-native",
+    ".nsh",
+]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -4,137 +4,123 @@
   <strong>简体中文</strong> · <a href="en/CONTRIBUTING.md">English</a>
 </p>
 
-本文档阐述 Purivox 项目的开发环境搭建、架构分层规则、代码风格规范、多语言维护流程、测试验证与持续集成/发布指南。
+本文档阐述 Purivox 项目的开发环境搭建、架构分层规则、Rust 与 TSX/NSH 编码规范、五语言国际化维护、本地验证门禁与发布流程。
 
 ## 开发环境搭建
 
-项目使用 [uv](https://docs.astral.sh/uv/) 作为包管理与隔离环境工具。克隆仓库后，在根目录执行依赖同步：
+项目基于 **Rust（Edition 2024）**、**Bun** 与 **Native Shell CLI (`nsh` 0.9.0+)** 构建。克隆仓库后，在根目录安装前端校验依赖：
 
 ```bash
-uv sync --locked
+bun install --frozen-lockfile
 ```
 
-Python 解释器版本由 `.python-version` 统一指定，`uv` 将自动配置并初始化隔离虚拟环境。
-
-验证本地环境运行状况：
+验证本地环境：
 
 ```bash
-uv run --locked purivox                                        # 启动桌面图形界面
-QT_QPA_PLATFORM=offscreen uv run --locked purivox --selftest   # 无头模式执行自检冒烟测试
+nsh run                                          # 启动 NSH 原生桌面应用
+bun run verify                                   # Biome 检查 + 架构边界 + nsh check/build/test
+cargo test --workspace --release                 # 运行纯 Rust DSP 引擎与 CLI 测试
+cargo run --release -p purivox-cli -- --selftest # 运行端到端管线自检
 ```
 
-依赖变更使用 `uv add <package>`、`uv add --dev <package>` 或 `uv add --group deploy <package>`，并将同步更新的 `pyproject.toml` 与 `uv.lock` 一同提交。
-
-请勿在该环境中安装其他可能导出同名 `qfluentwidgets` 命名空间的第三方 Qt 组件，以防符号解析冲突。
+如需开发或测试链接下载功能，请确保 `yt-dlp`（可选 `ffmpeg`）位于系统 `PATH` 中。
 
 ## 模块分层准则
 
 系统依赖方向严格自顶向下：
-- `src/shared/` 作为底层共享基础设施，严禁导入 `app`、`entrypoints` 或任何 `features/`；
-- 各业务功能包（`src/features/`）自包含业务页面、数据模型与处理逻辑，相互之间严禁跨包导入；
-- 外壳层（`src/app/` 与 `src/web/`）负责多模块协同编排，严禁反向导入 `entrypoints/`；
-- 两个或以上功能包共享的算法、数据类型或配置常量必须下沉至 `src/shared/`，严禁通过重导出建立隐式依赖。
 
-分层边界由 `tests/test_architecture.py` 静态检查，违背分层约束将导致构建与测试失败。
+```text
+App.tsx ─▶ src/app/ ─▶ src/features/* ─▶ src/shared/ ─▶ ext/purivox-native ─▶ crates/purivox-dsp
+                             │                │                                       ▲
+                             └────▶ src/ui/ ◀─┘                                       │
+                                      │                                       crates/purivox-cli
+                                 nsh/base, nsh
+```
+
+- `src/ui/` 仅导入 `nsh`、`nsh/base` 与同层组件，严禁导入 `shared`、`features/*`、`app` 或 `App.tsx`；
+- `src/shared/` 可导入 `src/ui/` 与 `purivox-native`，严禁导入 `features/*`、`app` 或 `App.tsx`；
+- 各功能包（`src/features/*`）互不导入，且**严禁直接导入 `nsh/base` 控件**（所有交互控件由 `src/ui/` 封装）；
+- `src/app/` 严禁导入 `App.tsx`；
+- `crates/purivox-dsp` 严禁引入任何 `nsh-*` 依赖；`ext/purivox-native` 保持独立 `[workspace]` 并被根 `Cargo.toml` 排除，避免与 `.nsh/rust/` 构建冲突。
+
+前端分层由 `scripts/check-architecture.mjs`（`bun run arch`）静态检查，违背规则将导致 CI 与 `bun run verify` 失败。
 
 ## 编码规范
 
-### Python 规范
+### Rust（`crates/`、`ext/`）
 
-- 模块顶部统一使用 `from __future__ import annotations`，所有函数签名与数据结构必须具备完整的类型标注；
-- 任务与配置数据模型优先使用不可变数据类（`@dataclass(frozen=True, slots=True)`），固定枚举集合使用 `StrEnum`；
-- 模块日志统一通过 `logging.getLogger(__name__)` 获取，禁止吞咽非预期异常；
-- 代码格式与静态检查遵循 Ruff 规则集（行宽限制 100 字符，启用 E、F、I、UP、B、SIM、RUF 规则）。
+- 使用 Rust Edition 2024；对用户输入、文件 I/O 与外部进程结果禁止使用 `unwrap()`/`expect()`，统一通过 `crates/purivox-dsp/src/error.rs` 返回结构化错误；
+- 保持 `cargo fmt --check` 与 `cargo clippy --workspace --all-targets -- -D warnings` 零警告；
+- `ext/purivox-native` 仅作薄 FFI 绑定，所有耗时计算与 I/O 必须在 `nsh_core::blocking(...)` 内执行，严禁阻塞 NSH 引擎线程；
+- 所有跨边界 DTO 使用 `#[derive(JsObject)]` 或 `#[derive(PropEnum)]`（camelCase 字符串联合），确保 `.nsh/types/purivox-native.d.ts` 自动保持同步；
+- 解码、重采样、匹配、拉伸、分块对消与写出循环中须定期检查 `CancellationToken`。
 
-### Qt 与桌面端交互
+### TSX、UI 与设计系统（`src/`、[DESIGN.md](../DESIGN.md)）
 
-- 页面组件仅负责界面渲染与事件发射，后台异步任务统一由 `app/job_presenter.py` 协调并交由 `shared/tasks.py` 的 `TaskRunner` 调度执行；
-- 跨线程接收信号的槽函数必须显式标注 `@Slot(<type>)`，确保 Qt 运行时正确派发排队连接；
-- 优先采用 Qt 推荐的最佳实践（如表格数据使用 `QAbstractTableModel` 与 Fluent `TableView` 结合，网络请求使用 `QNetworkAccessManager`，文件校验写入使用 `QSaveFile`）；
-- 单一功能包内的独立控件应进行组件化拆分。
+- **语义令牌优先**：禁止硬编码 hex/RGBA 颜色、调色板类（如 `bg-zinc-*`）或任意点数字面量（如 `p-[13px]`），全部使用 `theme.json` 定义的语义类与 4 pt 间距刻度；
+- **组件封装边界**：业务模块一律使用 `src/ui/` 组件，不得直接导入 `nsh/base`；
+- **命令与快捷键**：窗口快捷键统一注册于 `src/shared/commands.ts`，由 `src/app/shortcuts.ts` 绑定并在 `src/app/AppMenu.ts` 同步；
+- **无障碍与动效**：每个可交互控件须具备清晰的 `focus-visible:` 焦点环，纯图标按钮必须提供 `accessibilityLabel`，所有动画遵循 `DESIGN.md` 动效令牌并尊重 `reduceMotion()`；
+- **格式与检查**：使用 Biome 推荐规则与制表符缩进（`bun run lint` / `bun run format`），例外规则须在行内注明原因。
 
-### 音频处理与内存管理
+### 音频处理与 DSP 演进准则
 
-- 长音频处理必须结合 `create_pcm_audio` 与流式分块循环（分块常量统一使用 `shared.audio.BLOCK_FRAMES`），禁止直接将全文件载入普通内存数组；
-- 密集计算循环中须定期调用 `CancellationToken.raise_if_cancelled()` 响应任务取消；
-- 音频写出统一使用 `write_wav_atomic` 原子写入；
-- 导出文件严格保持输入音频的原生采样率与格式位深（8/16-bit PCM 输出为 16-bit PCM，其余及有损格式输出为 24-bit PCM），严禁进行无物理意义的升采样。
-
-### DSP 算法演进准则
-
-- 所有对消算法的输出信号仅允许从原始混音中重构提取，禁止将参考信号或其反相波形直接写入输出；
-- DSP 算法改动须通过量化指标验证（使用 `tools/eval_cancellation.py` 执行基线比对），并配合实际现场素材进行试听核对。
+- 导出文件严格保持现场输入音频的原生采样率与格式位深（8/16-bit PCM 输出 16-bit WAV；24/32-bit PCM、浮点与有损输入输出 24-bit WAV），严禁无物理意义的升采样；
+- 长音频按 `BLOCK_FRAMES`（262 144 帧）流式处理，桌面端使用 `memmap2` 映射并主动释放非活跃页，写出统一采用临时文件 + 原子替换；
+- DSP 算法改动须以量化指标为依据：提交前运行 `purivox eval` 与 `purivox bench` 对比对消深度、引擎分派、耗时与峰值 RSS，并配合真实舞台素材试听核对。
 
 ## 多语言国际化（i18n）
 
-多语言文案源文件为 Qt Linguist XML 格式（`src/resources/i18n/*.ts`），编译生成的 `*.qm` 二进制文件供应用运行时加载：
+五种语言（`zh_cn`、`zh_tw`、`en_us`、`ja_jp`、`ko_kr`）作为静态 TypeScript 词库内置于 `src/shared/i18n/`：
 
-```text
-src/resources/i18n/zh_cn.ts   src/resources/i18n/zh_cn.qm
-src/resources/i18n/zh_tw.ts   src/resources/i18n/zh_tw.qm
-src/resources/i18n/en_us.ts   src/resources/i18n/en_us.qm
-src/resources/i18n/ja_jp.ts   src/resources/i18n/ja_jp.qm
-src/resources/i18n/ko_kr.ts   src/resources/i18n/ko_kr.qm
-```
-
-1. **键值维护**：`.ts` 文件按上下文键名（Key）组织。新增文案前应优先复用现有词条；
-2. **正体中文规范**：`zh_tw` 遵循台湾正体中文技术术语习惯（如「檔案」、「取樣率」、「辨識」、「快取」等）；
-3. **编译要求**：修改任一 `.ts` 后，须执行重新编译并将更新后的 `.ts` 与 `.qm` 一并提交：
-
-```bash
-for locale in zh_cn zh_tw en_us ja_jp ko_kr; do
-  uv run --locked pyside6-lrelease "src/resources/i18n/$locale.ts" \
-    -qm "src/resources/i18n/$locale.qm"
-done
-```
-
-4. **完整性约束**：测试套件会校验五种语言的键集合完全一致，且不存在过期 `.qm` 文件。
-
-## 构建清单配置
-
-新增 `src/` 下的顶层包时，须把它加入 `pyproject.toml` 的 `[tool.hatch.build.targets.wheel] packages`，否则 wheel 会静默漏掉它；`tests/test_packaging.py` 会核对这份清单与源码目录。
-
-独立可执行文件由 PyInstaller 按 `deployment/purivox.spec` 构建，它会自动收集 `src/` 下的全部顶层包，无需另行登记。只经 `importlib` 动态导入的模块仍须写进 spec 的 `hiddenimports`。这类遗漏要到冻结程序首次运行到那里才会暴露，因此 CI 会用 `deployment/smoke.sh` 把每个平台的构建产物实际运行一遍（启动 GUI，再跑一次 CLI 对消）。
+1. **键集合一致**：新增、修改或删除文案键时，必须同步更新全部五种语言文件；
+2. **正体中文规范**：`zh_tw` 须符合台湾正体技术术语（如「檔案」、「取樣率」、「辨識」、「資料夾」、「位元深度」），禁止直接做简繁字形转换；
+3. **术语统一**：严格遵循四项核心产品术语（`舞台/现场录音`、`歌曲音源`、`现场人声/消音结果`、`垫音`）；
+4. **进度解耦**：Rust 核心仅发出未翻译的 `(key, values)` 进度事件，由前端与 CLI 各自按当前语言渲染。
 
 ## 本地验证流程
 
-在提交代码前，请执行完整的本地自动化测试与静态检查（Qt 测试须在离屏环境下运行）：
+提交代码前请执行完整门禁：
 
 ```bash
-uv run --locked ruff check src tests
-uv run --locked ruff format --check src tests
-QT_QPA_PLATFORM=offscreen uv run --locked pytest
-QT_QPA_PLATFORM=offscreen uv run --locked purivox --selftest
-uv build
+# 前端 + NSH 完整验证（Biome + 架构边界 + nsh check + nsh build + nsh test）
+bun run verify
+
+# Rust 格式化、静态检查与发布态测试
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+
+# CLI 自检与算法/性能回归
+cargo run --release -p purivox-cli -- --selftest
+cargo run --release -p purivox-cli -- eval
+cargo run --release -p purivox-cli -- bench
 ```
 
-针对长音频进行的 15 分钟高负载基准测试（检查内存泄漏与接缝连续性，需显式开启）：
+如需验证真实窗口渲染与截图（需桌面或浏览器环境）：
 
 ```bash
-QT_QPA_PLATFORM=offscreen uv run --locked pytest tests/benchmarks --runslow
+nsh test App.tsx --target linux
+nsh test App.tsx --target web --browser /usr/bin/google-chrome-stable
 ```
 
-修改文档后，须确保文档链接与双语对称性测试通过：
-
-```bash
-QT_QPA_PLATFORM=offscreen uv run --locked pytest tests/test_documentation.py
-```
+修改文档后，请确认 `README.md` / `README_EN.md` 及 `docs/` / `docs/en/` 逐文件成对存在且无断链。
 
 ## Git 提交规范
 
-- **Commit 标题**：格式为 `type(scope): description`（小写祈使句，无句号）。常见类型：`feat`、`fix`、`perf`、`refactor`、`docs`、`ci`、`build`、`chore`；
-- **Commit 正文**：建议使用英文清晰说明改动背景、关键约束与技术选型原因，按 80 字符列宽折行；
-- **更新日志**：面向用户的实质性改动须同步更新 `CHANGELOG.md` 中对应版本小节（中英双语对照）。
+- **Commit 标题**：`type(scope): description`（小写祈使句，无句号）。常见类型：`feat`、`fix`、`perf`、`refactor`、`docs`、`ci`、`build`、`chore`；常见范围：`dsp`、`ui`、`native`、`cli`、`audio`、`i18n`、`isolation`、`settings`、`shared`、`release`；
+- **Commit 正文**：使用英文说明改动背景、关键约束与设计取舍，按 80 字符列宽折行；
+- **更新日志**：面向用户的实质性改动须同步更新 `CHANGELOG.md`（中英双语对照）。
 
 ## 发布流程（维护者参考）
 
-1. 更新 `src/app/version.py` 中的 `__version__`；
-2. 在 `CHANGELOG.md` 顶部新增对应的版本小节：`## v<版本> — <日期>`；
-3. 提交变更并打上带注释的版本标签：
+1. 同步更新 `nsh.json`、`package.json` 及 `crates/`、`ext/` 中的版本号；
+2. 在 `CHANGELOG.md` 顶部新增对应版本小节：`## v<版本> — <日期>`；
+3. 提交变更并推送带注释标签：
 
 ```bash
-git tag -a v1.0.0 -m "Purivox v1.0.0"
+git tag -a v2.0.0 -m "Purivox v2.0.0"
 git push origin main --follow-tags
 ```
 
-GitHub Actions 将自动触发 `release.yml`，执行质量检查、跨平台编译（Linux、Windows、macOS arm64/x86_64）并发布 Release 工件与校验和。AUR 软件包在 GitHub Release 完成后由维护者执行 `deployment/aur/publish.sh` 更新。
+GitHub Actions `release.yml` 将自动执行完整质量门禁、通过 `nsh package` 构建多平台桌面与 Web 产物、编译各平台 `purivox` 独立 CLI 并发布 `SHA256SUMS` 校验文件。

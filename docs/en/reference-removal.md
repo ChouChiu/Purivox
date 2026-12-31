@@ -49,7 +49,7 @@ Reference cancellation relies strictly on acoustic coherence between the live re
 flowchart LR
     mix["Live Recording"] --> read["Dual-Channel Loading"]
     ref["Reference Audio"] --> read
-    read --> rate["Sample Rate Alignment (soxr)"]
+    read --> rate["Sample Rate Alignment (rubato)"]
     rate --> tempo["Global Tempo Estimation & WSOLA"]
     tempo --> enabled{"Auto Alignment?"}
     enabled -->|Yes| coarse["Multi-Band Flux / GCC-PHAT<br/>Coarse Time Alignment"]
@@ -74,7 +74,7 @@ The global search procedure operates as follows:
 4. **Acceptance Thresholds**: A candidate speed is accepted only if: correlation score $\ge 0.25$, score exceeds non-neighborhood peaks by $\ge 10\%$, score exceeds unit speed ($1.0$) by $\ge 0.04$, and tempo deviation is $\ge 0.2\%$. These constraints prevent false corrections on non-stretched material.
 5. **WSOLA Time Stretching**: Stretches the reference audio via Waveform Similarity Overlap-Add (WSOLA). Each frame searches within a nominal $\pm 7.5\text{ ms}$ range for maximum waveform continuity, windowed with a $64\text{ ms}$ Hann window at $50\%$ overlap. Channels share identical offsets to preserve inter-channel phase coherence. WSOLA preserves transient definition better than traditional phase vocoders, avoiding transient dispersion and coherence loss.
 
-Tempo search and stretching are implemented purely in NumPy and SciPy under `shared/dsp/rate.py` and `shared/dsp/stretch.py` to maintain WebAssembly runtime compatibility.
+Tempo search and WSOLA stretching are implemented in pure Rust under `crates/purivox-dsp/src/reference_removal/dsp/rate.rs` and `crates/purivox-dsp/src/reference_removal/dsp/stretch.rs`, requiring no external native shared libraries and guaranteeing identical results across desktop, CLI, and Web targets.
 
 ### Coarse Delay Alignment
 
@@ -105,6 +105,10 @@ x_{\mathrm{aligned}}(t) = x\bigl(t - d(t)\bigr)
 $$
 
 Fractional interpolation employs a radius-3 Lanczos kernel precomputed over $8192$ phases (quantization noise below $-80\text{ dBFS}$). Sliding energy windows use prefix sums to reduce window computation from $O(N \cdot M)$ to $O(N)$.
+
+### Local Stutters in the Reference Vocal
+
+When the reference vocal briefly repeats over continuous accompaniment, cancellation first uses the existing alignment. The residual is searched for offsets of 0.10–1.8 seconds. A local shift requires waveform evidence of repetition in the source, a stronger match to the residual at that offset, and support for the original alignment on both sides. The verified span is fitted jointly against the original reference and the shifted mid signal. Short fades blend it into the original result, and the backing export uses the joint estimate over the same span. Recovery depends on finding a waveform in the reference that matches the stage residual.
 
 ## Coherent Cancellation and Complex Transfer Estimation
 
@@ -143,7 +147,13 @@ $$
 \gamma = \frac{\gamma^2_{\text{adj}}}{\gamma^2_{\text{adj}} + \frac{p}{N_{\text{eff}}}\bigl(1 - \gamma^2_{\text{adj}}\bigr) + \varepsilon}
 $$
 
-When the reference is uncorrelated, $\gamma \to 0$ and the linear stage bypasses the input signal unchanged.
+When the reference is uncorrelated, $\gamma \to 0$ and the linear stage bypasses the input signal unchanged. When IRLS robust weights are active, each time-frequency cell scales its effective observations by Kish's factor $S_1^2 / S_2$ so down-weighted live vocal bursts do not inflate degrees of freedom.
+
+### Role-Decoupled, Multi-Scale Adaptive Windows
+
+Time-averaging windows are decoupled by physical role instead of sharing one `sigma` length: Pass 1 robust weights use a fixed 1.5 s window to track vocal phrases; reverberant leakage and incoherent/side power regressions use at least 6.0 s (avoiding fitting a 2 s `T_60` tail inside a 1 s window); reconstructed backing gain smoothing uses 2.0 s; and the FFT-size probe uses 4.0 s.
+
+In the default automatic mode (`sigma = auto` / `0`), the complex transfer matrix $H(t, f)$ scales each base window smoothly across log-frequency from 1.5× at low frequencies ($\le 200\text{ Hz}$, slow phase drift) to 0.5× at high frequencies ($\ge 8\text{ kHz}$, rapid phase rotation). Three scales (**10 s / 3 s / 1 s**) are evaluated and hierarchically soft-blended from slow to fast per time-frequency cell using an FPE-penalized weighted local residual score over a shared 0.5 s comparison window, keeping stationary and vocal-heavy passages on the low-variance slow estimate while tracking sudden mic motion or phase shifts quickly. The CLI retains `--sigma 1|3|8|16` as an explicit override.
 
 Diagonal regularization thresholds are bounded below by median spectral energy to prevent unstable amplification during quiet reference passages.
 
@@ -201,36 +211,6 @@ mid/side reasoning behind centre/side processors such as Phamtom Center. Here it
 residual soft-mask stage, after the coherent subtraction: measured, it buys 0.1-1.0 dB of extra
 cancellation depth on the clock drift and hall scenes for about 1.7% more processing time.
 
-### Centre Extraction After Cancellation
-
-Once the cancellation is finished, a centre-extraction stage runs on the output, which is what
-phantom-centre plugins do. The criterion is the inter-channel coherence and balance of each
-time-frequency cell:
-
-$$
-M_\text{centre} = \left(\frac{\min(|L|,|R|)}{\max(|L|,|R|)}\right)^{-w/100} \cdot \frac{|L+R| - |L-R|}{|L+R|}
-$$
-
-The first term is the balance and the second expands to exactly $1 - \sqrt{(1-\rho)/(1+\rho)}$,
-where $\rho$ is the inter-channel coherence. $w$ is the width control (`_CENTRE_WIDTH`, $-50$); a
-negative value makes the balance term stricter and keeps more of a centre cell. The mask is
-smoothed over the same two passes the main mask gets, then scales the side while the mid is left
-alone.
-
-The stage only runs when the removal was the wide part of the capture: the removed content must be
-at least `_CENTRE_MIN_WIDTH_RATIO` times as wide as the output, and at least
-`_CENTRE_MIN_REMOVED_SHARE` of the output energy, so a removal that took almost nothing cannot
-produce a ratio out of noise. That gate is physical. Only when the content taken out is the wide
-one is the remainder worth purifying towards the centre; where the capture heard a mono PA the
-playback is the perfect phantom centre and the crowd is not, and extracting the centre there
-deletes the live voice. Measured, the ratio is 9.8-198x on the captures the stage helps and
-0.02-2.3x on the captures it does not.
-
-Measured against the coherent cancellation alone: rooms and halls gain 1.7-2.5 dB of extra depth,
-clock drift 1.4-1.5 dB (2.1-2.6 dB above 4 kHz), with live fidelity rising by the same small
-margin. The two-path PA, unrelated reference, reference-only word and phase-decorrelated scenes
-come out bit for bit unchanged.
-
 ### Literature and Industry Comparisons
 
 - **Adaptive Filtering & Spectral Subtraction**: Gorlow, Ramona, and Pachet's study on [accompaniment removal in live solos](https://arxiv.org/abs/1611.08905) compares adaptive filtering and subband Wiener filtering. Purivox adopts STFT complex subtraction coupled with adjusted coherence masking.
@@ -241,7 +221,27 @@ come out bit for bit unchanged.
 
 Outputs undergo finite-value sanity checks and dynamic peak protection. Exported PCM WAV files match input sampling rates and format bit depths (16-bit for 8/16-bit inputs; 24-bit for float, lossy, or wider inputs).
 
-Automated tests verify delay offsets, drift tracking, tempo criteria, phase inversions, room transfer responses, uncorrelated reference immunity, and chunk boundary transitions. The evaluation suite `tools/eval_cancellation.py` measures cancellation depth and waveform fidelity across synthetic test scenes.
+Automated tests in `crates/purivox-dsp` verify delay offsets, drift tracking, tempo criteria, phase inversions, room transfer responses, uncorrelated reference immunity, and chunk boundary transitions. The CLI command `purivox eval` measures cancellation depth and waveform fidelity across synthetic test scenes, while `purivox bench` reports phase-by-phase wall time and peak RSS.
+
+### Synthetic Regression Baseline
+
+Measured with `purivox eval` (`strength=100%, sigma=3`) and `purivox bench` (180 s 44.1 kHz stereo, `sigma=3, strength=75, align=true`) as regression evidence only:
+
+| Evaluation Scene (`purivox eval`) | Rust (`purivox-dsp`) | Legacy Python Baseline |
+|---|---:|---:|
+| `room_25ms` | 13.82 dB · fidelity 0.9813 | 12.68 dB · fidelity 0.9810 |
+| `room_60ms` | 9.11 dB · fidelity 0.9805 | — |
+| `room_250ms` | 7.96 dB · fidelity 0.9460 | 6.30 dB · fidelity 0.9262 |
+| `phase_correlated_stereo` | 22.18 dB · fidelity 0.9791 | 22.18 dB · fidelity 0.9837 |
+| `hot_playback_12db` | 22.12 dB · fidelity 0.9791 | 22.18 dB · fidelity 0.9837 |
+| `unrelated_reference` | preserved 0.999996 | preserved 1.0000 |
+| `offset_50ms_align` | align corr 1.000000 | — |
+
+| Benchmark (`purivox bench`, 180 s) | Rust | Legacy Python (NumPy/SciPy) | Speedup |
+|---|---:|---:|---:|
+| `processing` (core DSP) | **2.129 s** | 4.864 s | **2.28×** |
+| `analyzing_output` | **0.002 s** | 0.009 s | **4.50×** |
+| **TOTAL (end-to-end)** | **3.511 s** | 6.028 s | **1.72×** (**>20×** vs Pyodide/WASM) |
 
 ## Export Stem Modes and Non-Additive Trade-Offs
 

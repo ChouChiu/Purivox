@@ -6,142 +6,129 @@
 
 ## Design Goals
 
-Purivox decouples user interfaces, feature packages, and shared infrastructure. The Graphical User Interface (GUI) and Command-Line Interface (CLI) serve as lightweight wrappers responsible for collecting parameters, dispatching execution, and reporting progress and results. Core processing routines are implemented as pure Python functions independent of GUI dependencies, allowing the desktop GUI, CLI, and WebAssembly browser runtime to execute identical pipelines while facilitating headless automated testing.
+Purivox strictly separates its interactive shells from its signal-processing core:
+
+- **Pure Rust Core Engine (`crates/purivox-dsp`)**: Zero UI or NSH dependencies. Implements audio decoding, resampling, tempo estimation, fingerprint matching, timeline editing, dual-engine reference cancellation, download caching, and synchronized multi-track playback.
+- **Thin FFI Bridge (`ext/purivox-native`)**: Exposes the core engine to NSH via `#[native_module("purivox-native")]` with auto-generated TypeScript declarations (`.nsh/types/purivox-native.d.ts`).
+- **Standalone Native CLI (`crates/purivox-cli`)**: Links `purivox-dsp` directly with zero GUI runtime dependencies for batch processing, self-testing, evaluation, and benchmarking.
+- **NSH Multi-Platform UI (`src/` + `App.tsx`)**: Built with Native Shell (NSH) and an app-owned Shadcn-style component library (`src/ui/`), targeting Linux, macOS, Windows, and Web from a single TSX codebase.
 
 ## Layered Architecture
 
 ```text
-src/entrypoints/                 Entry points: startup shims for GUI and CLI
-src/app/                         Desktop shell: MainWindow, presenters, and thread runners
-src/features/                    Feature implementations: pages, models, and domain pipelines
-├── reference_removal/           Reference cancellation: matching, timeline, dual engines, and DSP
-├── home/                        Landing view and navigation shortcuts
-└── settings/                    Configuration, localization, and release update checks
-src/shared/                      Shared foundations: audio I/O, general DSP, config, logging, and UI cards
-src/web/                         WebAssembly runtime shell: JS bridge, timeline serialization, and memory limits
-src/resources/                   Static assets: translation catalogs and SVG brand assets
+App.tsx                         Entry: <Window id="main">, ErrorBoundary, ToastStack
+src/app/                        Shell: AppShell, native AppMenu, window shortcuts, navigation
+src/features/                   Feature packages (no cross-feature imports; no direct nsh/base)
+├── home/                       Studio launchpad (brand mark, drop/pick stage, 3-step guide)
+├── reference-removal/          Vocal Isolation Studio (InputsPanel, ParamsPanel, StatusBar,
+│                               TimelineInspector, PreviewDeck, TelemetryStrip, studioStore)
+└── settings/                   Settings (language, appearance, cookies, log level, updates)
+src/shared/                     Shared layer: app signals/storage, command registry, 5-locale i18n,
+                                formatters, native.ts wrapper, DownloadDialog
+src/ui/                         Shadcn-style semantic primitives wrapping nsh/base + motion tokens
+
+ext/purivox-native/             NSH native module (standalone Cargo workspace -> purivox-dsp)
+crates/purivox-dsp/             Pure Rust DSP & domain engine (shared / reference_removal / fetch_audio / playback)
+crates/purivox-cli/             Standalone native CLI binary (`purivox`)
 ```
 
-Dependencies flow strictly top-to-bottom:
+Dependencies flow strictly downward:
 
 ```mermaid
 flowchart LR
-    entry["Entrypoints<br/>src/entrypoints"] --> app["Desktop App<br/>src/app"]
-    browser["Browser Shell<br/>src/web"] --> feature["Features<br/>src/features"]
-    browser --> shared["Shared<br/>src/shared"]
-    app --> feature
-    app --> shared
-    feature --> shared
+    entry["App.tsx"] --> app["src/app"]
+    app --> features["src/features/*"]
+    app --> shared["src/shared"]
+    features --> shared
+    features --> ui["src/ui"]
+    shared --> ui
+    ui --> nsh["nsh / nsh/base"]
+    shared --> native["ext/purivox-native"]
+    native --> dsp["crates/purivox-dsp"]
+    cli["crates/purivox-cli"] --> dsp
 ```
 
-`src/app` and `src/web` are peer orchestration shells: `app` manages desktop Qt components, while `web` interfaces with the Pyodide WebAssembly runtime.
+### Architecture Enforcement Gates
 
-### Architectural Invariants
+Frontend boundaries are statically verified by `scripts/check-architecture.mjs` (`bun run arch`):
 
-`tests/test_architecture.py` verifies the following AST import boundaries:
-- `src/shared/` must never import from `app`, `entrypoints`, or `features`;
-- Feature modules (`features/`) must never import from each other;
-- Neither `app` nor `web` may import from `entrypoints`;
-- Components shared across multiple features or entry points must reside in `src/shared/` (e.g., `BLOCK_FRAMES`, `AUDIO_EXTENSIONS`, `log_flux_bands()`, and `validate_reference_settings()`).
+- `src/ui/` imports only `nsh`, `nsh/base`, and sibling `src/ui/` files — never `shared`, `features/*`, `app`, or `App.tsx`.
+- `src/shared/` may import `src/ui/` and `purivox-native`, never `features/*`, `app`, or `App.tsx`.
+- `src/features/<name>/` never imports another feature, `app`, `App.tsx`, or `nsh/base` directly (all interactive controls must come from `src/ui/`).
+- `src/app/` never imports `App.tsx`.
 
-URL download utilities (wrapping yt-dlp) reside in `src/shared/download/` and are imported dynamically in GUI slots to preserve fast desktop startup times. The WebAssembly runtime excludes download tools.
+On the Rust side, root `Cargo.toml` isolates `members = ["crates/purivox-dsp", "crates/purivox-cli"]` and excludes `ext/purivox-native` and `.nsh`. `purivox-dsp` carries zero `nsh-*` dependencies so `cargo test --workspace` and `purivox-cli` build cleanly without an NSH runtime, while `ext/purivox-native` keeps its own `[workspace]` so `.nsh/rust/` never collides with the root workspace.
 
-## Task Execution Model
+## Concurrency & Execution Model
 
-UI components emit start and cancel signals rather than managing thread lifecycles directly.
+The NSH engine thread handles UI events and rendering and must never run blocking CPU or disk I/O work.
 
 ```mermaid
 flowchart LR
-    page["GUI Page"] -->|Immutable Parameters| job["Job Dataclass"]
-    job --> window["MainWindow"]
-    window --> presenter["JobPresenter<br/>Page State & Progress"]
-    presenter --> runner["TaskRunner<br/>Exclusive Execution"]
-    runner -->|Owns| worker["QThread + Task"]
-    worker --> pipeline["Processing Pipeline"]
-    cli["CLI"] -->|Synchronous Invocation| pipeline
-    pipeline --> result["Result Dataclass"]
-    result -->|Qt Signals| page
-    cancel["Cancel Request"] -.-> token["CancellationToken"]
+    ui["NSH UI / studioStore"] -->|invoke| native["ext/purivox-native"]
+    native -->|nsh_core::blocking| pool["Worker Thread + Rayon Pool"]
+    pool -->|executes| pipeline["crates/purivox-dsp"]
+    pool -->|unbounded_channel| bridge["Engine-Thread Async Task"]
+    bridge -->|ProgressEvent| ui
+    ui -->|JobHandle.cancel| token["CancellationToken (AtomicBool)"]
     token -.-> pipeline
 ```
 
-1. **State Coordination**: `MainWindow` constructs immutable job objects and delegates UI state and progress to `JobPresenter`; each page shows its own result through `show_result()`, so `JobPresenter` depends on no feature;
-2. **Thread Exclusivity**: `TaskRunner` in `shared/tasks.py` manages the lifecycles of the `QThread` and its task, enforcing that each window runs at most one background task concurrently; the download dialog's `DownloadRunner` reuses the same runner;
-3. **Clean Teardown**: `TaskRunner` emits its `finished` signal only after thread deferred deletion completes, preventing race conditions during application shutdown or test teardown;
-4. **Cooperative Cancellation**: CLI and GUI share a cooperative `CancellationToken`. Long-running processing loops periodically invoke `raise_if_cancelled()` to respond to abort signals.
+1. **Off-Thread Execution**: `ext/purivox-native` runs all probing, matching, rendering, downloading, and waveform peak computation inside `nsh_core::blocking(...)`, where DSP blocks fan out across CPU cores via Rayon.
+2. **Structured Progress**: Worker threads emit untranslated `ProgressEvent { value, key, values }` tuples over `tokio::sync::mpsc::unbounded_channel` to an engine-thread task that updates JS callbacks/signals.
+3. **Cooperative Cancellation**: `CancellationToken` wraps `Arc<AtomicBool>`. The UI cancels via `JobHandle.cancel()` (`Esc` or Cancel button); the CLI flips the same token on `SIGINT` (`ctrlc`). All heavy loops (decode, resample, match, stretch, cancel, write) poll it regularly.
+4. **Persistent Studio Mount**: `StudioPage` remains mounted and hidden when navigating to Home or Settings so running jobs and active A/B audio previews are never interrupted.
 
-## Audio Data and Memory Management
+## Audio Data & Memory Management
 
-The primary audio container is `AudioData`, representing `[channels, frames]` planar `float32` arrays. Audio processing utilizes chunked streaming and disk mapping:
+Core audio buffers live in `crates/purivox-dsp/src/shared/audio/io.rs` as planar `f32` (`[channels][frames]`) `AudioData`:
 
-- **Chunked Processing**: Intensive operations (decoding, analysis, resampling, writing) process blocks of `BLOCK_FRAMES = 262144` frames;
-- **Fallback Decoding**: Formats unsupported by libsndfile fall back to Qt Multimedia pipeline decoders;
-- **Resampling**: High-quality sample rate conversions use streaming libsoxr;
-- **Memory Mapping**: Desktop audio paths write temporary data to `np.memmap` files, calling `release_mapped_pages()` to unmap completed chunks;
-- **WebAssembly Adaptation**: Under WebAssembly (Emscripten), where virtual filesystems reside directly in heap memory, `create_pcm_audio` allocates directly on the heap to avoid duplicate memory copies (see [Browser Build](web.md));
-- **Atomic Writes**: WAV exports write to temporary sibling files before executing atomic replacements (`os.replace`), preventing corrupt files from partial runs or cancellations.
+- **Native Decoding**: Pure-Rust `symphonia` decodes WAV, FLAC, MP3, AAC/M4A, OGG/Vorbis, Opus, AIFF, and WebM with exact frame-range seeking (`read_audio_range`).
+- **Chunked Streaming**: Decoding, statistics, copying, and writing stream in `BLOCK_FRAMES = 262 144`-frame blocks.
+- **High-Precision Resampling**: `audio/resample.rs` uses `rubato` for chunked sinc resampling (`ResampleStream` and `conform_rate`).
+- **Memory Mapping & Page Release**: On desktop targets, large intermediate buffers map temporary files via `memmap2` and release inactive pages via `madvise(MADV_DONTNEED)`. On `wasm32`, buffers allocate directly on the heap to avoid virtual-filesystem double copies.
+- **Atomic WAV Output**: `hound` writes to a same-directory temporary file and commits via atomic replacement, preventing partial or corrupted outputs on cancellation.
 
-## Dual-Engine Architecture
+## Zero-Latency Synchronized A/B/Original Preview
 
-The unified entry point `run_isolation_job` first executes source matching via `analyze_stage`, then dispatches execution to an engine based on geometric duration criteria:
+`crates/purivox-dsp/src/playback/player.rs` implements a lock-free multi-track `cpal` audio player exposed as `AudioPlayer`:
+
+- Holds **Original stage**, **Live vocal**, and **Backing** tracks concurrently on a shared sample-frame playhead.
+- Calling `setActiveTrack(slot)` switches the active read buffer inside the audio callback for instantaneous, sample-accurate A/B/Original comparison.
+- Playback position drives the live playhead cursor on `TimelineInspector`.
+
+## One Pipeline, Two Engines
+
+`crates/purivox-dsp/src/reference_removal/engine.rs:run_isolation_job` runs `analyze_stage` first and selects the execution engine by duration geometry:
 
 ```mermaid
 flowchart TB
-    input["Recording + Reference Tracks"] --> match["Source Matching<br/>analyze_stage"]
-    match --> choice{"Geometric Criteria"}
-    choice -->|Single Equal-Length Track (Unedited)| whole["Whole-File Path<br/>run_reference_job"]
-    choice -->|Matched Clips| stage["Segmented Path<br/>render_stage_job"]
-    whole --> out["PCM WAV Export<br/>Native Recording Spec"]
+    input["Stage/Live Recording + One or More Song Sources"] --> match["Source Matching<br/>analyze_stage"]
+    match --> choice{"Duration Geometry Rule"}
+    choice -->|Single source, Δduration ≤ 1.0s (unedited)| whole["Whole-File Engine<br/>run_reference_job"]
+    choice -->|Multi-source, partial match, or edited timeline| stage["Segmented Engine<br/>render_stage_job"]
+    whole --> out["PCM WAV Export<br/>Preserves native rate & bit depth"]
     stage --> out
 ```
 
-### Whole-File Path
+- **Whole-File Engine (`run_reference_job`)**: Stereo upmix → resample source to stage rate → global tempo search & WSOLA stretch → coarse alignment & 16 kHz drift tracking → Lanczos-3 warp → Rayon block-parallel coherent cancellation (adaptive 46 ms / 93 ms window, mid/side masking, -1 dBFS peak ceiling) → stats & atomic WAV write.
+- **Segmented Engine (`render_stage_job`)**: Copy stage audio to output buffer → for each enabled clip, read & resample source slice → tempo stretch → narrowband-gated drift alignment → coherent cancellation → 50 ms cosine crossfade blend (or sequential residual subtraction + backing sum when `stack` is enabled) → atomic WAV write. Unmatched gaps remain untouched.
+- **Format Preservation**: Output WAV files strictly match the stage recording's sample rate; 8/16-bit PCM exports as 16-bit WAV, while 24/32-bit PCM, float, and lossy inputs export as 24-bit WAV with zero artificial upsampling.
 
-Pipeline: stereo loading $\to$ source resampling $\to$ global tempo estimation and WSOLA stretching $\to$ coarse delay alignment and drift tracking $\to$ complex subtraction and residual masking $\to$ atomic export.
+## Responsive Layout & Design System
 
-Optimized for full-length song captures, applying unified clock drift and phase alignment across the entire recording.
+Visual presentation and interaction rules are specified in [DESIGN.md](../../DESIGN.md) and `theme.json`:
 
-### Segmented Path
+- **Semantic Tokens**: Zero hardcoded hex/RGBA colors or arbitrary pixel literals in UI code; all colors and radii come from `theme.json` and the 4 pt spacing scale.
+- **Adaptive Breakpoints**:
+  - Minimum desktop window: `480 × 520pt`.
+  - Sidebar collapses from `216pt` to a `56pt` icon rail below `860pt` (or manually via `Mod+\`).
+  - Studio splits into two panes (`340pt` left inspector + flexible right canvas) at `>= 1024pt` and stacks vertically below `1024pt`.
+  - Narrow viewports (`< 620pt`) stack the Home 3-step strip and compact panels vertically.
+- **Unified Commands & Native Menu**: `src/shared/commands.ts` is the single source of truth, bound once in `src/app/shortcuts.ts` and mirrored reactively in `src/app/AppMenu.ts`.
 
-Pipeline: fingerprint extraction $\to$ candidate clustering and timeline construction $\to$ prefilling output with live audio $\to$ iterating active clips $\to$ slice extraction and tempo stretching $\to$ local drift alignment (validated via $2\times2$ direct fit residual gating) $\to$ complex cancellation $\to$ 50 ms cosine crossfade $\to$ atomic export.
+## Localization, Settings & Error Boundaries
 
-Unmatched intervals preserve native live recording audio without truncation.
-
-### Format Integrity
-
-All export paths strictly match the native live recording specifications:
-- Sampling rate equals the input recording sampling rate;
-- 8-bit and 16-bit PCM inputs export as 16-bit PCM;
-- 24-bit/32-bit PCM, floating-point, and lossy inputs export as 24-bit PCM.
-
-Artificial upsampling is prohibited.
-
-## Responsive UI Architecture
-
-Desktop window geometry adapts across four responsive layout modes evaluated in `src/shared/ui/responsive.py`:
-
-| Mode | Width (px) | Layout Structure |
-|---|---|---|
-| `PORTRAIT` | $< 620$ | Single column; controls stack vertically below labels |
-| `HALF` | $< 960$ | Single column; controls inline with labels, tightened padding |
-| `LANDSCAPE` | $< 1440$ | Single column; standard margins |
-| `ULTRAWIDE` | $\ge 1440$ | Dual columns; content clamped to 1760 px maximum, centered |
-
-Layout metrics are determined by `PageScrollArea` and propagated down the hierarchy. Status labels and dropdowns utilize `shared.ui.allow_shrinking()` to prevent long file paths from expanding column widths.
-
-## Localization, Configuration, and Logging
-
-- **Configuration**: Managed via the QFluentWidgets `QConfig` singleton.
-- **Localization**: Uses Qt Linguist XML catalogs (`src/resources/i18n/*.ts`), compiled to binary `*.qm` files loaded by `QTranslator`. Translations are accessed via `shared.i18n.tr(key, **values)`. Language changes trigger page-level `retranslate()` handlers.
-- **Progress Protocol**: Processing pipelines issue untranslated key events via `shared.progress.report_progress()`, allowing both Qt desktop and WebAssembly web frontends to render localized progress text.
-- **Log Rotation**: Daily logs append to `logs/YYYY-MM-DD.log` under the user data directory, automatically purging expired files on startup.
-
-## Error Handling Boundaries
-
-- **Anticipated Failures**: Missing files, path collisions, and parameter violations raise `FileNotFoundError`, `KeyError`, or `ValueError`. The CLI exits with code 2 for anticipated errors, 1 for unhandled exceptions, and 130 for cancellation. The GUI presents errors via InfoBar notifications.
-- **Unhandled Exceptions**: Intercepted by `src/app/crash_handler.py`:
-  1. Full tracebacks are logged with CRITICAL severity to the active daily log file;
-  2. A diagnostic dialog opens, offering a button to launch the system default text viewer on the log;
-  3. GitHub Issue URLs prefill only system version, OS platform, and exception type, omitting local paths to avoid URL length errors (HTTP 414) and sensitive path disclosure;
-  4. Detailed log excerpts are copied to the system clipboard only upon clicking "Submit Issue", allowing users to inspect contents before submitting;
-  5. Diagnostic dialogs are limited to a single instance per session to prevent infinite dialog cascades during UI repaint events.
+- **5 Bundled Locales**: `src/shared/i18n/` bundles `zh_cn`, `zh_tw`, `en_us`, `ja_jp`, and `ko_kr` as static TypeScript catalogues with zero runtime fetch drift (`zh_tw` follows Taiwanese technical terminology).
+- **Persistence**: `src/shared/store.ts` persists language, appearance, log level, browser cookie settings, and update check preferences via NSH Storage.
+- **Error Handling & Exit Codes**: `crates/purivox-dsp/src/error.rs` separates validation/missing-file errors (CLI exit `2`), cooperative cancellation (exit `130`), and unexpected runtime errors (exit `1`). The NSH UI surfaces errors cleanly via `ErrorBoundary`, `Toast`, and inline field validation.

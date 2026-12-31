@@ -1,0 +1,26 @@
+{
+    "Updates": {
+        "CheckAtStartup": false
+    },
+    "Download": {
+        "CookiesBrowser": "none",
+        "CookiesKeyring": "auto"
+    },
+    "QFluentWidgets": {
+        "FontFamilies": [
+            "Segoe UI",
+            "Microsoft YaHei",
+            "PingFang SC"
+        ],
+        "ThemeColor": "#ff308cc6",
+        "ThemeMode": "Auto"
+    },
+    "General": {
+        "Language": "zh_cn",
+        "LogLevel": "INFO",
+        "Theme": "auto"
+    },
+    "Reference": {
+        "OutputTracks": "both"
+    }
+}

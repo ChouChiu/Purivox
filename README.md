@@ -4,14 +4,16 @@
   <strong>简体中文</strong> · <a href="README_EN.md">English</a>
 </p>
 
-**[▶ 在浏览器中直接使用](https://purivox.wwchun.top/)**（基于 WebAssembly，纯本地计算，音频不会上传至服务器）
+**[▶ 在浏览器中直接使用](https://purivox.wwchun.top/)**（NSH Web 构建，纯本地计算，音频不会上传至服务器）
 
-Purivox 是一款面向舞台与现场录音的伴奏/垫音消除（Vocal Isolation）工具，提供桌面端与浏览器端两种运行形态，基于 Python、PySide6 及 PySide6-Fluent-Widgets 构建。核心的参考消音功能遵循统一的处理流程：输入一段舞台/现场录音，并提供对应的歌曲参考音源。
+Purivox 是一款面向舞台与现场录音的参考引导人声分离与垫音消除（Vocal Isolation）工具，基于 **Native Shell (NSH)** 与原生 **Rust DSP 引擎**（`purivox-dsp`）构建，提供原生桌面端（Linux / macOS / Windows）、Web 端以及独立原生命令行工具（`purivox`）。核心参考消音遵循统一的处理流程：输入一段**舞台/现场录音**，并提供录音中播放过的一份或多份**歌曲音源**，导出**现场人声**（消音结果）与/或**垫音**。
 
-- **单音源模式**：自动对齐并消除该歌曲成分。当音源与录音时长基本一致时，支持全时长全局倍速与时钟漂移校正；若仅覆盖录音局部，则在匹配区间内分段处理。
-- **断点与加段**：自动逐段匹配同一音源，卡顿、删段或 dancebreak 后重新定位；没有可信匹配的区间保留现场原音。
+> **术语说明**：本文与界面中的**垫音（Backing）**指现场播放系统实际重放的那部分歌曲音源成分（包含音源中的垫唱人声），而非歌曲的纯伴奏（Accompaniment）。导出垫音轨时，系统会用估计出的现场传递特性重建歌曲音源，从而保留原曲音源的清晰度。
+
+- **单音源模式**：自动对齐并消除该歌曲成分。当音源与录音时长基本一致（相差 1 秒以内）时，走整文件路径，在全时长执行全局倍速与时钟漂移校正；若仅覆盖录音局部，则在匹配区间内分段处理。
+- **断点与加段**：自动逐段匹配同一音源，卡顿、删段或 dancebreak 后重新定位；没有可信匹配的区间完整保留现场原音。
 - **多音源模式**：自动在长录音中定位各歌曲所在时间范围，并对各匹配片段分别执行消除。输入音源文件的顺序不影响定位结果。
-- **多音源叠消**：开启「多音源叠消」后，同一时间段里的所有音源都会逐层消除，而不只保留匹配度最高的一路，用于现场同时播放了多轨垫音的场合。识别不到的音源只列在「未识别」中，不阻止其余音源处理。
+- **多音源叠消**：开启「多音源叠消」后，同一时间段里的所有音源都会逐层消除，而不只保留匹配度最高的一路，用于现场同时播放了多轨垫音的场合。未匹配到的音源只列在「未识别」中，不阻止其余音源处理。
 
 参考对消仅处理能被参考音源解释的重放音频成分，因此会保留音源中不存在的现场人声、讲话、观众互动与环境杂音。消除效果取决于参考音源的准确性；若录音存在严重削波、大混响、与音源编曲版本不一致或音源选择有误，处理质量会有所下降。
 
@@ -19,147 +21,178 @@ Purivox 是一款面向舞台与现场录音的伴奏/垫音消除（Vocal Isola
 
 ## 主要特性
 
-- **现代界面**：基于 Fluent Design 构建，支持浅色、深色及跟随系统主题。
-- **多语言支持**：支持简体中文、繁体中文、英语、日语和韩语即时切换。
-- **高精度 DSP**：集成全局倍速估计与保音高拉伸（WSOLA）、粗时延对齐、局部时钟漂移跟踪及复数相干传递估计。
-- **智能时间线**：支持多音源识别、重复片段聚类与交互式时间线编辑。
-- **高效内存管理**：长音频流式分块处理（`BLOCK_FRAMES`）、协作式任务取消及原子化写入保障。
-- **真实规格输出**：导出音频严格沿用输入文件的采样率与对应位深，不进行无实际频谱增益的升采样。
-- **结果审查**：内置轻量播放器支持即时试听与音频统计信息查看。
-- **版本更新检查**：支持在设置页手动检查 GitHub Release 更新并查看更新日志。
-- **崩溃诊断**：按日期轮转本地日志，未捕获异常提供结构化日志查看与一键提交 Issue 入口。
-- **快捷键支持**：`Ctrl+O` 打开文件、`Ctrl+Return` 开始处理、`F5` 识别歌曲、`Esc` 取消、`Ctrl+P` 播放/暂停试听。
-- **链接获取音源**：支持通过 YouTube / YouTube Music 链接解析并下载参考音源，具备本地去重缓存。
-- **架构同构**：图形界面、命令行与 WebAssembly 浏览器端共享相同的核心算法管线。
+- **原生多平台界面（NSH）**：基于 Native Shell (NSH) 与自研 Shadcn 风格语义设计系统构建，支持浅色、深色与跟随系统主题、自定义标题栏、原生应用菜单以及窄屏/宽屏自适应工作室布局。
+- **原生 Rust DSP 引擎**：`crates/purivox-dsp` 以纯 Rust 实现完整的信号处理管线（Symphonia 解码、Rubato Sinc 重采样、RealFFT、WSOLA 倍速拉伸、Rayon 分块并行相干对消），桌面端、Web 端与原生 CLI 共享 100% 同一引擎。
+- **零延迟 A/B/原音同步试听**：内置无锁多轨 `cpal` 播放器，在精确同一采样帧上即时切换**现场人声**、**垫音**与**原始现场录音**。
+- **可视化波形与交互式时间线**：展示现场波形包络与各匹配片段（整曲 / 片段 / 未匹配 / 手动），支持点击跳转试听、表格内直接编辑起止范围、启用/跳过片段与手动补段。
+- **高效内存管理**：长音频采用 `BLOCK_FRAMES`（262 144 帧）流式分块与内存映射临时文件（`memmap2` + `madvise`），配合协作式取消与原子化 WAV 写出。
+- **真实规格输出**：导出 PCM WAV 严格沿用现场录音的原生采样率与对应位深（8/16-bit 输出 16-bit；24/32-bit 及有损输入输出 24-bit），不进行无实际频谱增益的升采样。
+- **五语言即时切换**：内建简体中文、正體中文、English、日本語与 한국어静态词库，切换即时生效且同步更新原生菜单。
+- **链接获取音源**：集成 `yt-dlp` 封装，支持 YouTube / YouTube Music 链接解析、关键词搜索、浏览器 Cookie 鉴权与本地视频 ID 去重缓存；并集成 `wrapper-lite`，使用安全保存的 `media-user-token` 搜索并下载 Apple Music 无损（ALAC）音源。
+- **完整键盘工作流**：全局统一命令注册表与快捷键绑定，所有核心操作均可仅用键盘完成。
+
+## 性能架构
+
+`crates/purivox-dsp` 将原 Python/NumPy/SciPy 管线完整迁移至原生 Rust 实现：
+
+- **分块并行**：Rayon 在多核上并行处理 ~45 秒对消窗口（≥2 秒 cos²/sin² 重叠拼接），不阻塞 NSH UI 线程。
+- **低内存占用**：桌面端使用 `memmap2` 映射中间缓冲并主动释放非活跃页（`MADV_DONTNEED`）；无 Python/Qt 运行时常驻开销。
+- **精确计算**：展开 2×2 / 3×3 Hermitian `LDL^H` 求解、O(N) 谱平滑、8192 相位 Lanczos-3 漂移重采样。
+
+### 实测性能与回归指标（Rust `purivox-dsp` vs 原 Python 管线）
+
+在 180 秒 44.1 kHz 立体声合成测试（`sigma=3, strength=75, align=true`，本机可通过 `purivox bench` 复现）中：
+
+| 阶段 | Rust (`purivox bench`) | 原 Python (NumPy/SciPy) | 加速比 |
+|---|---:|---:|---:|
+| 核心对消 (`processing`) | **2.129 s** | 4.864 s | **2.28×** |
+| 输出统计 (`analyzing_output`) | **0.002 s** | 0.009 s | **4.50×** |
+| 端到端总耗时 (`TOTAL`) | **3.511 s** | 6.028 s | **1.72×**（较旧 Pyodide/WASM 方案 **>20×**） |
+
+合成回归评测（`purivox eval`，`strength=100%, sigma=3`）：`phase_correlated_stereo` 对消深度 **22.18 dB**（与原基线完全持平），`room_25ms` **13.82 dB**（原 12.68 dB），`room_250ms` **7.96 dB**（原 6.30 dB），`unrelated_reference` 无关参考保留度 **0.999996**。合成指标仅用于算法回归验证，实际效果以现场录音听感为准。
 
 ## 安装指南
 
 ### 浏览器端
 
-若无需本地安装，可直接访问 [WebAssembly 浏览器版](https://purivox.wwchun.top/)。浏览器端复用相同的计算管线，由于受浏览器标签页堆内存上限约束，更适合处理中短音频，详见[浏览器版（WebAssembly）说明](docs/web.md)。
+无需本地安装，可直接访问 [Purivox Web 版](https://purivox.wwchun.top/)，在本地浏览器中运行同一处理管线；详见[多平台与 CLI 说明](docs/web.md)。
 
-### 桌面端安装包
+### 桌面端安装包与独立 CLI
 
-可直接前往 [Release 发布页](https://github.com/ChouChiu/Purivox/releases/latest) 下载预编译安装包：
-- **Windows**：`Purivox.exe`
-- **Linux**：`.deb`、`.rpm` 或自解压包 `purivox-linux-x86_64.tar.gz`
-- **macOS**：`purivox-macos-arm64.tar.gz`（Apple Silicon）或 `purivox-macos-x86_64.tar.gz`（Intel）
+前往 [Release 发布页](https://github.com/ChouChiu/Purivox/releases/latest) 下载对应平台的预编译包（附带 `SHA256SUMS` 校验文件）：
 
-发布包均附带 `SHA256SUMS` 校验文件。macOS 版本首次打开时，若提示未签名，请在“访达”中右键点击 `Purivox.app` 并选择“打开”。
+- **Linux**：`.deb`、`.rpm` 或 `AppImage`
+- **macOS**：Apple Silicon / Intel 应用包
+- **Windows**：桌面安装包
+- **独立 CLI**：各平台 `purivox` 原生命令行二进制文件
 
-### 源码运行
+macOS 版本首次打开时若提示未签名，请在「访达」中右键点击 `Purivox.app` 并选择「打开」。
 
-从源码运行需使用 [uv](https://docs.astral.sh/uv/) 包管理器。项目通过 `.python-version` 锁定 Python 版本并在项目目录内维护隔离环境：
+### 从源码运行
 
-```bash
-uv sync --locked
-```
-
-启动桌面图形界面：
+需要安装 **Rust**（Edition 2024 工具链）、**Bun** 与 **Native Shell CLI (`nsh` 0.9.0+)**；如需使用链接下载功能，系统中还需可用的 `yt-dlp`（可选 `ffmpeg`）。
 
 ```bash
-uv run --locked purivox
+# 安装前端校验依赖（Biome）
+bun install --frozen-lockfile
+
+# 启动 NSH 原生桌面应用
+nsh run
+
+# 构建并运行原生 Rust CLI
+cargo run --release -p purivox-cli -- --help
 ```
 
 ## 图形界面使用
 
-### 垫音消除
+### 垫音消除工作室
 
-1. 进入“垫音消除”页面，选择待处理的舞台/现场录音文件。
-2. 添加可能出现在录音中的歌曲参考音源。单份音源直接针对该曲消除，多份音源将在录音中自动定位。可以用文件对话框一次多选，也可以点「添加文件夹」把整个目录（含子目录）里的音频文件一次性加进来——音乐文件夹里的封面图、播放列表等非音频文件会被自动跳过。
-3. 存在多份音源时，点击“识别歌曲”，查看识别出的完整歌曲、短片段、未匹配区间及置信度。
-4. 检查时间线，可双击调整录音时间或音源范围，或取消勾选不需处理的片段。
-5. 在“导出内容”中指定输出音轨：仅消音结果（现场人声）、仅垫音（Backing），或两者同时导出。垫音轨基于估计的传递函数从原始音源重新渲染生成，在保留音源原始品质的同时反映现场重放的频响与电平。
-6. 若现场同时播放了多轨垫音（原曲伴奏叠加和声、伴唱轨等），打开「多音源叠消」：同一时间段上的每个音源都会依次消除，而不是只保留匹配度最高的一路。切换该开关后需重新识别歌曲。
-7. 调整消除强度后开始处理。若试听发现人声变薄或出现过度抑制的抽吸感，可调低强度或核对参考音源版本。
+1. 在**首页**或**垫音消除**左侧栏拖入/选择**舞台或现场录音**（`Mod+O`），再添加录音中播放过的**歌曲音源**（`Mod+Shift+O` 或「添加文件夹」）。
+2. 只处理一首歌时可直接点击**开始处理**（`Mod+Enter`）；录音包含多首歌、拼接或间奏时，建议先点**识别歌曲**（`F5`）检查波形与时间线。
+3. 在时间线中可点击波形块定位试听、取消勾选跳过片段、直接编辑起止时间或手动「添加片段」；未匹配区间保留现场原音。
+4. 选择导出**现场人声**、**垫音**或**两者**，按需调整消除强度（默认 75%）或开启**多音源叠消**。
+5. 完成后在底部**试听区**点击播放（`Mod+P`），使用**现场人声 / 垫音 / 原始现场**分段控件或 `Mod+Shift+A` 零延迟对比效果，并在下方遥测条查看采样率、位深、峰值与 RMS。
 
-> **提示**：请尽量选用与现场重放一致的母带版本。编曲变动、升降调、重新剪辑均会导致对消效果下降。未匹配区间将保持现场原音复制，不会被自动截断。
+### 常用快捷键
+
+| 操作 | 快捷键 |
+|---|---|
+| 打开舞台/现场录音 | `Mod+O`（macOS 为 `Cmd`，Linux/Windows 为 `Ctrl`） |
+| 添加歌曲音源 | `Mod+Shift+O` |
+| 从链接/搜索获取音频 | `Mod+D` |
+| 识别歌曲 | `F5` |
+| 开始处理（消除垫音） | `Mod+Enter` |
+| 取消任务 / 关闭浮层 | `Esc` |
+| 播放 / 暂停试听 | `Mod+P` |
+| 切换 A/B/原音试听轨 | `Mod+Shift+A` |
+| 折叠 / 展开侧边栏 | `Mod+\` |
+| 切换首页 / 工作室 / 设置 | `Mod+1` / `Mod+2` / `Mod+3` |
+| 打开设置 | `Mod+,` |
 
 ### 从链接获取参考音源
 
-在录音选择栏与音源列表中均提供「获取」按钮：
+在录音选择栏与音源列表中点击**获取**（`Mod+D`）：
 
-1. 支持直接粘贴 YouTube 或 YouTube Music 播放链接，或输入关键词搜索 YouTube 视频。
-2. 下载任务会自动记录在「已下载」列表中，重复链接将直接复用缓存。
-3. 链接附带播放列表参数时，仅提取当前单曲，不拉取整个播放列表。
-4. 在列表中选择所需音频后点击「使用所选」，即自动填入对应输入框。
+1. 直接粘贴 YouTube 或 YouTube Music 链接，或按平台搜索 YouTube 视频 / YouTube Music 歌曲。
+2. 已下载的音频保存在「已下载」标签页，支持按标题、频道或文件名筛选；相同视频 ID 自动复用本地缓存。
+3. 附带播放列表参数的链接仅提取当前单曲（`noplaylist`）。
+4. 若链接需要登录态（会员曲目、年龄限制或人机验证），可在**设置 → 浏览器 Cookie**中选择浏览器（Linux 下同时支持指定密钥环后端）。
 
-若系统安装有 FFmpeg，下载音频将转换为标准 WAV；未安装时保留原始容器文件，由解码回退流程读取。下载文件存放于应用数据目录的 `downloads/` 路径下。
+系统存在 `ffmpeg` 时默认提取为 WAV；未安装时保留原始容器，直接由内建 Symphonia 解码器读取。
 
-## 命令行使用
+## 命令行使用（`purivox`）
 
-### 查看帮助与版本
+独立原生 CLI 位于 `crates/purivox-cli`，发布包可直接运行 `purivox`，源码环境可用 `cargo run --release -p purivox-cli --` 替代。
 
-```bash
-uv run --locked purivox --version
-uv run --locked purivox --help
-uv run --locked purivox mr --help
-```
-
-### 参考对消
-
-执行标准参考对消：
+### 查看帮助、版本与自检
 
 ```bash
-uv run --locked purivox mr "现场录音.wav" "歌曲音源.wav" "现场人声.wav"
+purivox --version
+purivox --help
+purivox mr --help
+purivox --selftest
 ```
 
-指定消除强度、分析窗口并开启自动对齐：
+### 参考对消（`mr`）
 
 ```bash
-uv run --locked purivox mr "现场录音.wav" "歌曲音源.wav" "现场人声.wav" \
-  --strength 75 --sigma 8 --align
-```
+# 标准单音源对消
+purivox mr "现场录音.wav" "歌曲音源.wav" "现场人声.wav"
 
-常用参数说明：
+# 多音源、自定义强度与双轨导出
+purivox mr "演唱会录像.m4a" "歌曲A.flac" "歌曲B.flac" "现场人声.wav" \
+  --strength 75 --sigma 8 --align --tracks both --lang zh_cn
+```
 
 | 参数 | 可选值 | 说明 |
-|---|---:|---|
+|---|---|---|
 | `--strength` | `0`～`100` | 垫音消除强度，默认 `75` |
-| `--sigma` | `1`、`3`、`8`、`16` | 统计窗口秒数，默认 `1`（GUI 固定使用 `1`） |
-| `--align` / `--no-align` | 开 / 关 | 是否执行自动时延与漂移对齐，默认开启 |
-| `--stack` / `--no-stack` | 开 / 关 | 是否消除同一时间段上的所有音源（多轨垫音），默认关闭 |
-| `--tracks` | `vocal`、`backing`、`both` | 导出内容，默认 `vocal`（仅消音结果） |
-| `--lang` | `zh_cn`、`zh_tw`、`en_us`、`ja_jp`、`ko_kr` | 控制台进度信息语言 |
+| `--sigma` | `1`、`3`、`8`、`16` | 统计平滑窗口秒数，默认 `1`（GUI 固定使用 `1`） |
+| `--align` / `--no-align` | 开关 | 自动时延与漂移对齐，默认开启 |
+| `--stack` / `--no-stack` | 开关 | 多音源叠消（逐层消除重叠片段），默认关闭 |
+| `--tracks` | `vocal`、`backing`、`both` | 导出音轨，默认 `vocal` |
+| `--lang` | `zh_cn`、`zh_tw`、`en_us`、`ja_jp`、`ko_kr` | 控制台进度语言 |
 
-### 音源下载
+### 音源下载（`fetch`）
 
 ```bash
-uv run --locked purivox fetch "https://www.youtube.com/watch?v=..."   # 直接下载
-uv run --locked purivox fetch "关键词" --limit 5                      # 搜索候选
-uv run --locked purivox fetch "关键词" --pick 2                       # 下载指定序号项
-uv run --locked purivox fetch --list                                  # 列出本地下载缓存
+purivox fetch "https://www.youtube.com/watch?v=..."   # 直接下载
+purivox fetch "关键词" --limit 5                      # 搜索 YouTube 视频
+purivox fetch "歌名 歌手" --music                      # 搜索 YouTube Music 歌曲
+purivox fetch "关键词" --pick 2                       # 下载指定序号项
+purivox fetch --list                                  # 列出本地缓存
 ```
 
-| 参数 | 可选值 | 说明 |
-|---|---:|---|
-| `--out` | 目录路径 | 保存目录，默认存放于应用数据目录下的 `downloads/` |
-| `--limit` | 整数 | 搜索结果数量上限，默认 `10` |
-| `--pick` | 整数 | 下载搜索列表中的指定条目（从 1 开始）；不指定则仅展示结果 |
-| `--list` | 开关 | 列出已下载缓存列表 |
+下载成功后在标准输出打印文件绝对路径，可直接串联给 `purivox mr`。
 
-下载成功后将在标准输出打印生成的文件绝对路径，可直接与 `purivox mr` 配合使用。
+### 算法评测与基准（`eval` / `bench`）
 
-## 输入输出规范与技术说明
+```bash
+purivox eval    # 合成场景对消深度与双引擎分派回归测试
+purivox bench   # 分阶段耗时与峰值内存（RSS）基准
+```
 
-- **格式支持**：WAV、FLAC、OGG 等常见无损及压缩格式由 libsndfile 原生支持；系统支持的其他媒体格式尝试通过 Qt Multimedia 接口解码。
-- **采样率与规格**：参考对消全程在现场音频的原始采样率下处理，输出文件严格保持输入采样率与对应格式位深（8-bit / 16-bit PCM 输出 16-bit；24-bit / 32-bit PCM、浮点及有损格式输出 24-bit PCM），不进行虚假的升采样。
-- **文件保护**：输出文件不可覆盖任一输入源文件。写出流程采用临时文件加原子替换（`os.replace`），避免任务中断损坏原文件或输出残留半成品。
-- **任务取消**：支持通过 `Ctrl+C`（CLI）或界面按钮协作式中止任务。
+## 输入输出规范
+
+- **格式支持**：内建 Rust Symphonia 解码器原生支持 WAV、FLAC、MP3、AAC/M4A、OGG/Vorbis、Opus、AIFF、WebM 等常见格式，无需依赖外部解码框架。
+- **采样率与位深**：全程在现场录音原生采样率下处理；8/16-bit PCM 输出 16-bit WAV，24/32-bit PCM、浮点及有损格式输出 24-bit WAV。
+- **文件安全**：禁止覆盖任何输入文件；写出采用同目录临时文件 + 原子替换，任务中止不留残缺产物。
+- **协作式取消**：CLI 监听 `Ctrl+C`（退出码 `130`），界面通过 `JobHandle.cancel()` 及时终止后台任务。
 
 ## 技术文档
 
-算法设计、数据流架构与开发指南参见 [docs/](docs/README.md)：
+系统架构、DSP 算法原理与开发指南参见 [docs/](docs/README.md)：
 
 - [架构与数据流](docs/architecture.md)
 - [参考对消](docs/reference-removal.md)
 - [音源匹配、时间线与分段渲染](docs/matching.md)
-- [浏览器版（WebAssembly）](docs/web.md)
+- [多平台架构与原生 CLI](docs/web.md)
 - [开发与贡献](docs/CONTRIBUTING.md)
+- [设计系统与交互规范（DESIGN.md）](DESIGN.md)
 
 ## 许可证与致谢
 
 - [Vocal-Extractor](https://github.com/IamYei/Vocal-Extractor)：频域人声消除思路参考。
 - [Ultimate Vocal Remover GUI](https://github.com/Anjok07/ultimatevocalremovergui)：无参考音源场景的深度学习分离基准工具。
 
-本项目采用 [AGPL-3.0-or-later](LICENSE) 许可证开源发布。使用的 PySide6-Fluent-Widgets 遵循 GPLv3，商业使用请遵循上游许可条款。
+本项目采用 [AGPL-3.0-or-later](LICENSE) 许可证开源发布。

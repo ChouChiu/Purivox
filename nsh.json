@@ -1,0 +1,29 @@
+{
+	"name": "Purivox",
+	"id": "top.wwchun.purivox",
+	"version": "2.0.0",
+	"build": 1,
+	"theme": "theme.json",
+	"updater": {
+		"github": "ChouChiu/Purivox"
+	},
+	"capabilities": {
+		"network": {
+			"hosts": ["api.github.com", "github.com", "*.githubusercontent.com"]
+		},
+		"clipboard": true,
+		"picker": true,
+		"statusBar": true,
+		"notifications": true,
+		"windows": true,
+		"application": true,
+		"openUrl": {
+			"schemes": ["https", "http", "file"]
+		}
+	},
+	"dependencies": {
+		"purivox-native": {
+			"path": "ext/purivox-native"
+		}
+	}
+}

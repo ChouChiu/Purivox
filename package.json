@@ -1,0 +1,21 @@
+{
+	"name": "purivox",
+	"private": true,
+	"version": "2.0.0",
+	"type": "module",
+	"description": "Reference-guided vocal isolation for stage and live recordings, built with Native Shell (NSH)",
+	"scripts": {
+		"check": "nsh check",
+		"build": "nsh build",
+		"test": "nsh test",
+		"lint": "biome check",
+		"format": "biome check --write",
+		"arch": "bun run scripts/check-architecture.mjs",
+		"rust:test": "cargo test --workspace",
+		"rust:bench": "cargo test --workspace --release",
+		"verify": "bun run lint && bun run arch && nsh check && nsh build && nsh test"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.6.11"
+	}
+}

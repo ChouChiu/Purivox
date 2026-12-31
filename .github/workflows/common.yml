@@ -2,21 +2,17 @@ name: Common
 
 # Every artifact this repository produces is built here, and both triggers run
 # the very same file: build.yml on a branch or a pull request, release.yml on a
-# tag.  Nothing calls it with parameters, because a release must not be built
+# tag. Nothing calls it with parameters, because a release must not be built
 # differently from what the branch builds.
 on:
   workflow_call:
 
 permissions:
   contents: read
-  # The web job publishes the static site; Pages needs both to deploy.
-  pages: write
-  id-token: write
 
 env:
-  QT_QPA_PLATFORM: offscreen
-  UV_NO_PROGRESS: "1"
-  UV_PYTHON_PREFERENCE: only-managed
+  CARGO_TERM_COLOR: always
+  NSH_VERSION: "0.8.1"
 
 defaults:
   run:
@@ -26,7 +22,7 @@ jobs:
   quality:
     name: Quality gates
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout code
@@ -34,13 +30,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check the tag matches the packaged version
-        # A release build fails here, in the first minutes, rather than after
-        # every build has run: the tag is what the update check compares against,
-        # so a tag that does not name the version it ships must never publish.
+      - name: Check the tag matches nsh.json version
         if: ${{ github.ref_type == 'tag' }}
         run: |
-          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/app/version.py)"
+          version="$(jq -r .version nsh.json)"
           tag="${GITHUB_REF_NAME#v}"
           if [[ "${tag%%-*}" != "$version" ]]; then
             echo "::error::${GITHUB_REF_NAME} does not name the packaged version ${version}"
@@ -48,90 +41,81 @@ jobs:
           fi
           echo "releasing ${GITHUB_REF_NAME} from version ${version}"
 
-      - name: Setup uv
-        id: setup-uv
-        uses: astral-sh/setup-uv@v10.0.1
-        with:
-          version: "0.12.2"
-          python-version: "3.14"
-          enable-cache: true
-          cache-python: true
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
-
-      - name: Prepare logs
-        run: mkdir -p logs
-
-      - name: Restore system cache
-        id: system-cache
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/apt-archives
-          key: >-
-            apt-${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-libegl1-libpulse0-v1
-
       - name: Install system deps
         run: |
-          {
-            apt_cache_dir="${RUNNER_TEMP}/apt-archives"
-            sudo install -d -m 0755 "$apt_cache_dir"
-            sudo install -d -o _apt -g root -m 0700 "$apt_cache_dir/partial"
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends \
-              -o Dir::Cache::archives="$apt_cache_dir" \
-              libegl1 libpulse0
-            sudo chown -R "$(id -u):$(id -g)" "$apt_cache_dir"
-          } 2>&1 | tee logs/system-deps.log
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev libgtk-4-dev pkg-config
 
-      - name: Sync dependencies
-        run: uv sync --locked --group deploy 2>&1 | tee logs/sync.log
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
-      - name: Lint code
-        id: lint
-        run: uv run --locked ruff check src tests 2>&1 | tee logs/lint.log
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        id: format
-        run: uv run --locked ruff format --check src tests 2>&1 | tee logs/format.log
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
 
-      - name: Run tests
-        id: tests
-        run: >-
-          uv run --locked pytest --junitxml=test-results/pytest.xml
-          2>&1 | tee logs/tests.log
-
-      - name: Run self-test
-        id: self-test
-        run: uv run --locked purivox --selftest 2>&1 | tee logs/self-test.log
-
-      - name: Check test report
-        id: test-report
-        if: ${{ always() }}
+      - name: Install nsh CLI
         run: |
-          if [[ -f test-results/pytest.xml ]]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          if ! command -v nsh >/dev/null 2>&1 || [[ "$(nsh --version)" != *"$NSH_VERSION"* ]]; then
+            cargo install nsh-cli --version "$NSH_VERSION" --locked
           fi
+          nsh --version
+
+      - name: Prepare test output directory
+        run: mkdir -p test-results
+
+      - name: Rust format check
+        id: rust-fmt
+        run: cargo fmt --all -- --check
+
+      - name: Rust clippy
+        id: rust-clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Rust workspace tests
+        id: rust-tests
+        run: cargo test --workspace --release
+
+      - name: CLI self-test
+        id: cli-selftest
+        run: cargo run --release --bin purivox -- --selftest
+
+      - name: Install Bun dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Biome lint and format check
+        id: biome
+        run: bun run lint
+
+      - name: Architecture layering check
+        id: arch
+        run: bun run arch
+
+      - name: NSH type check
+        id: nsh-check
+        run: nsh check
+
+      - name: NSH bundle build
+        id: nsh-build
+        run: nsh build
+
+      - name: NSH headless tests
+        id: nsh-test
+        run: nsh test --junit test-results/nsh.xml
 
       - name: Upload test results
         id: test-artifact
-        if: ${{ steps.test-report.outputs.exists == 'true' }}
+        if: ${{ always() && hashFiles('test-results/nsh.xml') != '' }}
         uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ github.run_id }}
-          path: test-results/pytest.xml
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload logs
-        id: logs-artifact
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: quality-logs-${{ github.run_id }}
-          path: logs/*.log
+          path: test-results/nsh.xml
           if-no-files-found: ignore
           retention-days: 14
 
@@ -144,207 +128,70 @@ jobs:
           | Check | Result |
           |---|---|
           | Job | `${{ job.status }}` |
-          | Ruff | `${{ steps.lint.outcome }}` |
-          | Format | `${{ steps.format.outcome }}` |
-          | Tests | `${{ steps.tests.outcome }}` |
-          | Self-test | `${{ steps.self-test.outcome }}` |
-          | uv cache | `${{ steps.setup-uv.outputs.cache-hit }}` |
-          | System cache | `${{ steps.system-cache.outputs.cache-hit }}` |
-
-          - Test report: ${{ steps.test-artifact.outputs.artifact-url || 'Not uploaded' }}
-          - Quality logs: ${{ steps.logs-artifact.outputs.artifact-url || 'Not uploaded' }}
+          | Cargo fmt | `${{ steps.rust-fmt.outcome }}` |
+          | Cargo clippy | `${{ steps.rust-clippy.outcome }}` |
+          | Cargo test | `${{ steps.rust-tests.outcome }}` |
+          | CLI self-test | `${{ steps.cli-selftest.outcome }}` |
+          | Biome | `${{ steps.biome.outcome }}` |
+          | Architecture | `${{ steps.arch.outcome }}` |
+          | NSH check | `${{ steps.nsh-check.outcome }}` |
+          | NSH build | `${{ steps.nsh-build.outcome }}` |
+          | NSH test | `${{ steps.nsh-test.outcome }}` |
           MARKDOWN
 
-  web:
-    name: Build browser bundle
+  build-linux:
+    name: Package Linux
     needs: quality
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    timeout-minutes: 35
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
         with:
           persist-credentials: false
-
-      - name: Setup bun
-        uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: "1.4.0"
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-        working-directory: web
-
-      - name: Lint and typecheck
-        id: check
-        # Biome's recommended rules, tsc, and the front-end layering check that
-        # mirrors tests/test_architecture.py.  `build` runs these too; naming
-        # them here tells a failed run apart from a broken bundle.
-        run: bun run check
-        working-directory: web
-
-      - name: Build site
-        id: site
-        # `generate` packs src/ into the archive Pyodide unpacks and turns the
-        # Qt Linguist catalogues into the JSON the page translates from; both are
-        # imported by the bundle, so Vite fingerprints them and a visitor cannot
-        # pair this deploy's code with the previous deploy's assets.  `check` runs
-        # tsc and the front-end layering check before Vite sees anything.
-        run: bun run build
-        working-directory: web
-
-      - name: Upload site artifact
-        id: site-artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: web-bundle-${{ github.run_id }}
-          path: web/dist
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Configure Pages
-        if: ${{ github.ref == 'refs/heads/main' }}
-        uses: actions/configure-pages@v6
-
-      - name: Package for Pages
-        if: ${{ github.ref == 'refs/heads/main' }}
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: web/dist
-
-      - name: Deploy to Pages
-        id: deploy
-        if: ${{ github.ref == 'refs/heads/main' }}
-        uses: actions/deploy-pages@v5
-
-      - name: Write summary
-        if: ${{ always() }}
-        run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
-          ## Browser bundle summary
-
-          | Item | Result |
-          |---|---|
-          | Job | `${{ job.status }}` |
-          | Lint + typecheck | `${{ steps.check.outcome }}` |
-          | Build | `${{ steps.site.outcome }}` |
-          | Deployed | ${{ steps.deploy.outputs.page_url || 'Not deployed (not main)' }} |
-
-          - Bundle artifact: ${{ steps.site-artifact.outputs.artifact-url || 'Not uploaded' }}
-          MARKDOWN
-
-  build:
-    name: Build Linux onefile
-    needs: quality
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Setup uv
-        id: setup-uv
-        uses: astral-sh/setup-uv@v10.0.1
-        with:
-          version: "0.12.2"
-          python-version: "3.14"
-          enable-cache: true
-          cache-python: true
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
-
-      - name: Prepare logs
-        run: mkdir -p logs
-
-      - name: Restore system cache
-        id: system-cache
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/apt-archives
-          key: >-
-            apt-${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-libegl1-libpulse0-rpm-v1
-          restore-keys: |
-            apt-${{ runner.os }}-${{ runner.arch }}-ubuntu-24.04-libegl1-libpulse0-
 
       - name: Install system deps
         run: |
-          {
-            apt_cache_dir="${RUNNER_TEMP}/apt-archives"
-            sudo install -d -m 0755 "$apt_cache_dir"
-            sudo install -d -o _apt -g root -m 0700 "$apt_cache_dir/partial"
-            sudo apt-get update
-            sudo apt-get install --yes --no-install-recommends \
-              -o Dir::Cache::archives="$apt_cache_dir" \
-              libegl1 libpulse0 rpm
-            sudo chown -R "$(id -u):$(id -g)" "$apt_cache_dir"
-          } 2>&1 | tee logs/system-deps.log
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev libgtk-4-dev pkg-config rpm
 
-      - name: Sync dependencies
-        run: uv sync --locked --no-dev --group deploy 2>&1 | tee logs/sync.log
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Build distributions
-        id: distributions
-        run: uv build 2>&1 | tee logs/distributions.log
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
 
-      - name: Build onefile
-        id: onefile-build
-        run: >-
-          uv run --locked --no-dev --group deploy
-          pyinstaller deployment/purivox.spec --noconfirm
-          2>&1 | tee logs/onefile-build.log
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
 
-      - name: Smoke-test onefile
-        id: onefile-smoke
-        run: deployment/smoke.sh dist/Purivox.bin 2>&1 | tee logs/onefile-smoke.log
-
-      - name: Archive onefile
+      - name: Install nsh CLI
         run: |
-          # Onefile emits one executable. It still goes into a tarball because
-          # GitHub artifacts do not preserve the executable bit.
-          tar -C dist -czf dist/purivox-linux-x86_64.tar.gz "Purivox.bin" \
-            2>&1 | tee logs/onefile.log
+          if ! command -v nsh >/dev/null 2>&1 || [[ "$(nsh --version)" != *"$NSH_VERSION"* ]]; then
+            cargo install nsh-cli --version "$NSH_VERSION" --locked
+          fi
 
-      - name: Install packaging tools
+      - name: Build CLI binary
+        id: cli-build
         run: |
-          # fpm builds both Linux packages from one staged tree; it shells out
-          # to rpmbuild, which the system deps step installed.
-          sudo gem install --no-document fpm 2>&1 | tee logs/packaging-tools.log
+          cargo build --release --bin purivox
+          ./target/release/purivox --selftest
+          mkdir -p dist/linux
+          tar -C target/release -czf dist/linux/purivox-cli-linux-x86_64.tar.gz purivox
 
-      - name: Build deb and rpm
-        id: linux-packages
-        run: >-
-          deployment/package-linux.sh dist/Purivox.bin dist
-          2>&1 | tee logs/linux-packages.log
+      - name: Package NSH Linux bundles
+        id: nsh-package
+        run: |
+          nsh package --target linux --format deb -o dist/linux
+          nsh package --target linux --format rpm -o dist/linux
 
       - name: Generate checksums
         run: |
-          # The version-prefixed glob keeps purivox-linux-x86_64.tar.gz out of
-          # the Python distribution list, which a bare purivox-*.tar.gz matched.
-          sha256sum dist/purivox-*.whl dist/purivox-[0-9]*.tar.gz \
-            | tee dist/SHA256SUMS-python logs/checksums.log
-          sha256sum dist/purivox-linux-x86_64.tar.gz dist/purivox_*.deb dist/purivox-*.rpm \
-            | tee dist/SHA256SUMS-linux | tee -a logs/checksums.log
-
-      - name: Upload distributions
-        id: distributions-artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: python-distributions-${{ github.run_id }}
-          path: |
-            dist/purivox-*.whl
-            dist/purivox-[0-9]*.tar.gz
-            dist/SHA256SUMS-python
-          if-no-files-found: error
-          retention-days: 14
-          compression-level: 0
+          cd dist/linux
+          sha256sum -- *.tar.gz *.deb *.rpm | tee SHA256SUMS-linux
 
       - name: Upload Linux packages
         id: linux-artifact
@@ -352,52 +199,19 @@ jobs:
         with:
           name: linux-packages-${{ github.run_id }}
           path: |
-            dist/purivox-linux-x86_64.tar.gz
-            dist/purivox_*.deb
-            dist/purivox-*.rpm
-            dist/SHA256SUMS-linux
+            dist/linux/*.tar.gz
+            dist/linux/*.deb
+            dist/linux/*.rpm
+            dist/linux/SHA256SUMS-linux
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
 
-      - name: Upload logs
-        id: logs-artifact
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-logs-${{ github.run_id }}
-          path: logs/*.log
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Write summary
-        if: ${{ always() }}
-        run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
-          ## Build summary
-
-          | Item | Result |
-          |---|---|
-          | Job | `${{ job.status }}` |
-          | Distributions | `${{ steps.distributions.outcome }}` |
-          | onefile build | `${{ steps.onefile-build.outcome }}` |
-          | onefile smoke test | `${{ steps.onefile-smoke.outcome }}` |
-          | deb + rpm | `${{ steps.linux-packages.outcome }}` |
-          | uv cache | `${{ steps.setup-uv.outputs.cache-hit }}` |
-          | System cache | `${{ steps.system-cache.outputs.cache-hit }}` |
-
-          ### Artifacts
-
-          - Python distributions: ${{ steps.distributions-artifact.outputs.artifact-url || 'Not uploaded' }}
-          - Linux packages: ${{ steps.linux-artifact.outputs.artifact-url || 'Not uploaded' }}
-          - Build logs: ${{ steps.logs-artifact.outputs.artifact-url || 'Not uploaded' }}
-          MARKDOWN
-
   build-windows:
-    name: Build Windows onefile
+    name: Package Windows
     needs: quality
     runs-on: windows-2025
-    timeout-minutes: 30
+    timeout-minutes: 35
 
     steps:
       - name: Checkout code
@@ -405,101 +219,65 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup uv
-        id: setup-uv
-        uses: astral-sh/setup-uv@v10.0.1
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          version: "0.12.2"
-          python-version: "3.14"
-          enable-cache: true
-          cache-python: true
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
+          bun-version: "1.4.5"
 
-      - name: Prepare directories
-        run: mkdir -p logs
+      - name: Install nsh CLI
+        run: |
+          if ! command -v nsh >/dev/null 2>&1 || [[ "$(nsh --version)" != *"$NSH_VERSION"* ]]; then
+            cargo install nsh-cli --version "$NSH_VERSION" --locked
+          fi
 
-      - name: Sync dependencies
-        run: uv sync --locked --no-dev --group deploy 2>&1 | tee logs/sync.log
+      - name: Build CLI binary
+        id: cli-build
+        run: |
+          cargo build --release --bin purivox
+          ./target/release/purivox.exe --selftest
+          mkdir -p dist/windows
+          cp target/release/purivox.exe dist/windows/purivox-cli-windows-x86_64.exe
 
-      - name: Build onefile
-        id: onefile-build
-        run: >-
-          uv run --locked --no-dev --group deploy
-          pyinstaller deployment/purivox.spec --noconfirm
-          2>&1 | tee logs/onefile-build.log
-
-      - name: Smoke-test onefile
-        id: onefile-smoke
-        run: deployment/smoke.sh dist/Purivox.exe 2>&1 | tee logs/onefile-smoke.log
+      - name: Package NSH Windows bundle
+        id: nsh-package
+        run: nsh package --target windows -o dist/windows
 
       - name: Generate checksums
         run: |
-          # Onefile emits a single .exe. Windows has no executable bit to
-          # preserve and the artifact upload zips it anyway, so it ships as is.
-          sha256sum dist/Purivox.exe \
-            | tee dist/SHA256SUMS-windows | tee logs/checksums.log
+          cd dist/windows
+          sha256sum -- *.zip *.exe | tee SHA256SUMS-windows
 
-      - name: Upload onefile
-        id: onefile-artifact
+      - name: Upload Windows packages
+        id: windows-artifact
         uses: actions/upload-artifact@v7
         with:
-          name: windows-onefile-${{ github.run_id }}
+          name: windows-packages-${{ github.run_id }}
           path: |
-            dist/Purivox.exe
-            dist/SHA256SUMS-windows
+            dist/windows/*.zip
+            dist/windows/*.exe
+            dist/windows/SHA256SUMS-windows
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
 
-      - name: Upload logs
-        id: logs-artifact
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-windows-logs-${{ github.run_id }}
-          path: logs/*.log
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Write summary
-        if: ${{ always() }}
-        run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
-          ## Windows build summary
-
-          | Item | Result |
-          |---|---|
-          | Job | `${{ job.status }}` |
-          | onefile build | `${{ steps.onefile-build.outcome }}` |
-          | onefile smoke test | `${{ steps.onefile-smoke.outcome }}` |
-          | uv cache | `${{ steps.setup-uv.outputs.cache-hit }}` |
-
-          ### Artifacts
-
-          - Windows onefile: ${{ steps.onefile-artifact.outputs.artifact-url || 'Not uploaded' }}
-          - Build logs: ${{ steps.logs-artifact.outputs.artifact-url || 'Not uploaded' }}
-          MARKDOWN
-
   build-macos:
-    name: Build macOS ${{ matrix.arch }} bundle
+    name: Package macOS ${{ matrix.arch }}
     needs: quality
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 35
     strategy:
-      # The two architectures are separate downloads on the release page, so
-      # one runner failing must not cancel the other and cost the release the
-      # bundle that would have built.
       fail-fast: false
       matrix:
         include:
           - arch: arm64
             runner: macos-15
           - arch: x86_64
-            # Intel macOS is a native build, not a cross-compile: the bundle
-            # pulls in numpy, scipy, soxr and soundfile, which ship one wheel
-            # per architecture rather than a universal2 one.
             runner: macos-15-intel
 
     steps:
@@ -508,112 +286,51 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Setup uv
-        id: setup-uv
-        uses: astral-sh/setup-uv@v10.0.1
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
         with:
-          version: "0.12.2"
-          python-version: "3.14"
-          enable-cache: true
-          cache-python: true
-          cache-dependency-glob: |
-            pyproject.toml
-            uv.lock
+          bun-version: "1.4.5"
 
-      - name: Prepare directories
-        run: mkdir -p logs
-
-      - name: Sync dependencies
-        run: uv sync --locked --no-dev --group deploy 2>&1 | tee logs/sync.log
-
-      - name: Build app bundle
-        id: bundle-build
-        run: >-
-          uv run --locked --no-dev --group deploy
-          pyinstaller deployment/purivox.spec --noconfirm
-          2>&1 | tee logs/bundle-build.log
-
-      - name: Verify the bundle's signature
+      - name: Install nsh CLI
         run: |
-          # PyInstaller signs the bundle ad hoc.  A seal that does not verify
-          # is what makes macOS refuse to open it, so it fails here rather than
-          # on a user's machine.
-          codesign --verify --strict --verbose=2 dist/Purivox.app 2>&1 \
-            | tee logs/codesign.log
+          if ! command -v nsh >/dev/null 2>&1 || [[ "$(nsh --version)" != *"$NSH_VERSION"* ]]; then
+            cargo install nsh-cli --version "$NSH_VERSION" --locked
+          fi
 
-      - name: Smoke-test app bundle
-        id: bundle-smoke
-        env:
-          # The frameless window hands winId() to AppKit as an NSView, which
-          # only the native platform gives it: offscreen crashes the window on
-          # construction, frozen or not.  The runner has a window server.
-          QT_QPA_PLATFORM: cocoa
-        run: >-
-          deployment/smoke.sh dist/Purivox.app/Contents/MacOS/Purivox
-          2>&1 | tee logs/bundle-smoke.log
-
-      - name: Show crash reports
-        if: ${{ failure() && steps.bundle-smoke.outcome == 'failure' }}
+      - name: Build CLI binary
+        id: cli-build
         run: |
-          # A native crash leaves no Python traceback; macOS keeps the report.
-          for report in ~/Library/Logs/DiagnosticReports/Purivox*; do
-            [[ -f "$report" ]] && head -c 60000 "$report"
-          done
+          cargo build --release --bin purivox
+          ./target/release/purivox --selftest
+          mkdir -p dist/macos
+          COPYFILE_DISABLE=1 tar -C target/release -czf "dist/macos/purivox-cli-macos-${{ matrix.arch }}.tar.gz" purivox
 
-      - name: Archive the bundle
+      - name: Package NSH macOS bundle
+        id: nsh-package
         run: |
-          # An .app is a directory: the tarball is what keeps the executable
-          # bits and the framework symlinks a bare artifact upload flattens.
-          # COPYFILE_DISABLE stops bsdtar writing an AppleDouble ._ entry
-          # beside every file it packs.
-          COPYFILE_DISABLE=1 \
-            tar -C dist -czf "dist/purivox-macos-${{ matrix.arch }}.tar.gz" Purivox.app \
-            2>&1 | tee logs/archive.log
+          nsh package --target macos --arch "${{ matrix.arch }}" -o dist/macos
+          codesign --verify --strict --verbose=2 dist/macos/Purivox.app
+          COPYFILE_DISABLE=1 tar -C dist/macos -czf "dist/macos/purivox-macos-${{ matrix.arch }}.tar.gz" Purivox.app
 
       - name: Generate checksums
         run: |
-          # macOS ships shasum, not the coreutils sha256sum the other jobs use.
-          shasum -a 256 "dist/purivox-macos-${{ matrix.arch }}.tar.gz" \
-            | tee "dist/SHA256SUMS-macos-${{ matrix.arch }}" | tee logs/checksums.log
+          cd dist/macos
+          shasum -a 256 -- *.tar.gz | tee "SHA256SUMS-macos-${{ matrix.arch }}"
 
-      - name: Upload bundle
-        id: bundle-artifact
+      - name: Upload macOS packages
+        id: macos-artifact
         uses: actions/upload-artifact@v7
         with:
-          name: macos-bundle-${{ matrix.arch }}-${{ github.run_id }}
+          name: macos-packages-${{ matrix.arch }}-${{ github.run_id }}
           path: |
-            dist/purivox-macos-${{ matrix.arch }}.tar.gz
-            dist/SHA256SUMS-macos-${{ matrix.arch }}
+            dist/macos/*.tar.gz
+            dist/macos/SHA256SUMS-macos-${{ matrix.arch }}
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
-
-      - name: Upload logs
-        id: logs-artifact
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: build-macos-${{ matrix.arch }}-logs-${{ github.run_id }}
-          path: logs/*.log
-          if-no-files-found: ignore
-          retention-days: 14
-
-      - name: Write summary
-        if: ${{ always() }}
-        run: |
-          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
-          ## macOS ${{ matrix.arch }} build summary
-
-          | Item | Result |
-          |---|---|
-          | Job | `${{ job.status }}` |
-          | Bundle build | `${{ steps.bundle-build.outcome }}` |
-          | Bundle smoke test | `${{ steps.bundle-smoke.outcome }}` |
-          | uv cache | `${{ steps.setup-uv.outputs.cache-hit }}` |
-
-          ### Artifacts
-
-          - macOS bundle: ${{ steps.bundle-artifact.outputs.artifact-url || 'Not uploaded' }}
-          - Build logs: ${{ steps.logs-artifact.outputs.artifact-url || 'Not uploaded' }}
-          MARKDOWN
-

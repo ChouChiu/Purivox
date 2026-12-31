@@ -1,100 +1,88 @@
-# Browser Build (WebAssembly)
+# Multi-Platform Architecture and Native CLI
 
 <p align="left">
   <a href="../web.md">简体中文</a> · <strong>English</strong>
 </p>
 
-**Live Deployment: <https://purivox.wwchun.top/>**
+**Web deployment: <https://purivox.wwchun.top/>**
 
-The Purivox browser build is a backend-free static web application operating alongside the desktop GUI and CLI. Powered by [Pyodide](https://pyodide.org/), it compiles and runs core Python signal-processing pipelines directly in WebAssembly. Hosted statically on GitHub Pages, **it requires no backend server**: audio data remains entirely inside the user's browser tab.
+Purivox replaces the legacy dual Python/PySide6 desktop and Pyodide/Vite web implementations with a single **Native Shell (NSH)** application backed by one pure-**Rust DSP engine (`crates/purivox-dsp`)**, targeting Desktop (Linux, macOS, Windows), Web, and a standalone native CLI (`crates/purivox-cli`). Every target executes the exact same Rust signal-processing pipeline with zero duplicate implementations.
 
-## Scope of Support
+## Platform Matrix
 
-| Feature Module | Browser Support | Notes |
-|---|:---:|---|
-| Vocal Isolation (Matching + Timeline + Dual Engines) | ✅ | Fully ported and verified without Qt dependencies |
+| Target | Build Command | Shell & Rendering | Memory Model | URL Fetching (`yt-dlp`) | Synchronized A/B Preview |
+|---|---|---|---|---|---|
+| **Linux Desktop** | `nsh package --target linux` (`.deb` / `.rpm` / `AppImage`) | Native GTK 4 window, custom title bar, native menus | `memmap2` temp file + `madvise` page release | Supported (browser cookies & keyring) | Lock-free `cpal` zero-latency switching |
+| **macOS Desktop** | `nsh package --target macos` (arm64 / x86_64) | Native AppKit window, custom title bar, system menu bar | `memmap2` temp file + `madvise` page release | Supported (browser cookies) | Lock-free `cpal` zero-latency switching |
+| **Windows Desktop** | `nsh package --target windows` | Native Win32/WinUI window, custom title bar | `memmap2` temp file mapping | Supported (browser cookies) | Lock-free `cpal` zero-latency switching |
+| **Web Target** | `nsh package --target web` | NSH Web runtime (static client-side site, zero uploads) | Direct `wasm32` heap allocation | N/A (no local subprocesses in browser) | Browser audio output |
+| **Native CLI** | `cargo build --release -p purivox-cli` | Standalone `purivox` binary (zero GUI deps) | `memmap2` temp file + `madvise` page release | Supported (`purivox fetch`) | N/A |
 
-Core DSP algorithms reuse the code under `src/features/` directly, packaged into `purivox-src.zip` during build. No separate TypeScript implementations exist.
-
-## Runtime Architecture
+## Unified Topology
 
 ```mermaid
 flowchart TD
-    ui["Main Thread<br/>React + Fluent UI v9"] -->|Web Worker Messages| worker["Web Worker"]
-    worker -->|Initialize| pyodide["Pyodide (wasm32)"]
-    pyodide -->|Load Wheels| deps["numpy · scipy · soundfile · soxr"]
-    pyodide -->|Unpack Archive| sources["purivox-src.zip (src/ mirror)"]
-    sources --> bridge["web/bridge.py"]
-    bridge --> pipelines["run_isolation_job<br/>analyze_stage<br/>render_stage_job<br/>run_reference_job"]
+    tsx["NSH TSX Application<br/>App.tsx + src/{app,features,shared,ui}"] --> ffi["ext/purivox-native<br/>#[native_module('purivox-native')]"]
+    ffi --> dsp["crates/purivox-dsp<br/>Pure Rust Core Engine"]
+    cli["crates/purivox-cli<br/>Standalone Native CLI (purivox)"] --> dsp
+    tsx -.-> desktop["Desktop Targets<br/>Linux · macOS · Windows"]
+    tsx -.-> web["Web Target<br/>Client-Side Static Deployment"]
 ```
 
-- `src/web/bridge.py`: JSON-based bridge interface between JavaScript and Python, avoiding object proxy lifecycle leaks;
-- `src/web/timeline.py`: Timeline data serialization calling matching routines in `matching.py`;
-- `src/web/limits.py`: WebAssembly heap memory quota estimation and pre-execution rejection gates;
-- `web/`: Vite + React web application mirroring Python module organization.
+- **Single UI Codebase**: `App.tsx` and `src/` (design tokens, responsive breakpoints at `480×520pt` min, `860pt` sidebar collapse, `1024pt` 2-pane studio, and 5 bundled locales) compile cleanly for both Desktop and Web.
+- **Typed Native Contract**: `ext/purivox-native` derives `JsObject` and `PropEnum` to auto-generate `.nsh/types/purivox-native.d.ts`, guaranteeing compile-time parity between TypeScript and Rust.
+- **Engine-Thread Isolation**: All DSP, I/O, and subprocess work executes in `nsh_core::blocking(...)` (with Rayon block parallelism inside), streaming progress back to the engine thread over an unbounded channel.
 
-## Frontend Architecture
+## Web Target Adaptations
 
-The frontend project resides in `web/src/` organized by domain feature:
+The Web target (`wasm32-unknown-unknown`) runs 100% locally in the browser with no server-side processing:
 
-```text
-web/src/
-  main.tsx                       Application entrypoint
-  app/App.tsx                    App shell: navigation, theme, runtime bootstrapping
-  features/
-    reference_removal/           Isolation UI: MrPage.tsx, Timeline.tsx, job.ts
-    settings/                    Settings UI: SettingsPage.tsx
-  shared/                        Shared utilities
-    runtime/                     PurivoxClient, worker protocol, task hooks
-    worker/                      Pyodide worker lifecycle
-    audio/                       Browser decoding and chunked uploads
-    i18n/  ui/  jobs.ts  theme.ts
-```
+1. **Direct Heap Buffers**: Because `wasm32` has no host OS page cache for file-backed mappings, `crates/purivox-dsp/src/shared/audio/io.rs` allocates planar `Vec<f32>` buffers directly on the heap under `target_arch = "wasm32"` to avoid double copies.
+2. **Memory & Long-Recording Guidance**: Due to browser tab memory caps, multi-hour full-concert takes are best processed with the Desktop app or native CLI, where `memmap2` paging and multi-core Rayon threads apply.
+3. **Capability Scope**: External subprocess fetching (`yt-dlp`) is desktop/CLI-only; core reference cancellation, source matching, timeline editing, and waveform preview run identically on Web.
 
-Frontend architecture is checked statically via `scripts/check-architecture.mjs`, enforcing that `shared` remains domain-independent and feature packages do not import each other.
+## Standalone Native CLI (`purivox-cli`)
 
-## Adaptations for Qt-Free and Single-Threaded Environments
-
-1. **Localization Decoupling**: `shared/i18n.py` degrades gracefully without Qt, forwarding raw translation keys so the frontend can render strings from JSON catalogs generated from the same `.ts` sources. The page imports those catalogs, so they ship inside the bundle under a content hash and a page can only ever read the strings of the build it belongs to.
-2. **Sequential Dispatch**: Because Pyodide CPython lacks POSIX thread pooling, `process_audio` incorporates a sequential processing branch whose output is bit-identical to the multi-threaded path (verified by `tests/features/reference_removal/dsp/test_algorithms.py`).
-3. **Direct Heap Allocation**: In Emscripten, `mmap` cannot alias memory directly to the wasm32 heap. To prevent redundant allocations, `create_pcm_audio` allocates audio arrays directly on the heap.
-4. **Strided STFT Slicing**: `shared/dsp/spectral.py` extracts frames via direct stride hops rather than large intermediate matrices, preventing index overflows on 32-bit wasm32 addressing.
-
-## Frontend Implementation Details
-
-- **Dependency Loading & Progress**: Pyodide and scientific wheels total $\sim 23\text{ MB}$. The loader presents four distinct loading phases, leveraging parallel downloads to minimize cold start time.
-- **Chunked File Uploads**: Files are written into Emscripten virtual storage in $4\text{ MiB}$ chunks, providing total length headers upfront to allocate contiguous space.
-- **Custom Preview Player**: Built on the Web Audio API with Fluent UI styling, featuring continuous timeline scrubbing and text-labeled controls to avoid intrusive tooltip popovers.
-- **Persistent State**: Tabs hide via CSS rather than unmounting, maintaining background task execution and audio playback across navigation.
-- **Responsive Layout**: Inherits desktop breakpoints, stacking controls vertically on mobile viewports.
-
-## Memory Budgeting
-
-The wasm32 architecture imposes a $4\text{ GB}$ address space limit. `src/web/limits.py` enforces a conservative budget ceiling of `WASM_BUDGET_BYTES = 2.6 GB` (reserving headroom for runtime and heap fragmentation):
-
-```text
-Segmented:  input + 2×stage + 4×source_max + backing + export + DSP_workspace
-Whole-File: input + stage + 2×source + max(stage, source) + backing + export + DSP_workspace
-```
-
-Jobs exceeding this budget are rejected prior to execution with an invitation to use the desktop application; warnings trigger at $60\%$ utilization.
-
-## Task Cancellation and Lifecycle
-
-Because Pyodide runs synchronously in the Web Worker thread, cancellation cannot rely on polling interrupts. Cancellation is accomplished by **terminating the active Web Worker and re-initializing the runtime**. File references (`File`) are preserved in JavaScript memory and restored automatically upon worker re-instantiation.
-
-## Audio Decoding Strategy
-
-For formats unsupported by libsndfile (e.g., AAC in MP4), `probe_audio` falls back to the browser's native `AudioContext.decodeAudioData` API before passing converted PCM WAV data to the pipeline.
-
-## Local Development and Deployment
+`crates/purivox-cli` links `crates/purivox-dsp` directly (`clap` + `ctrlc`) with zero GUI runtime dependencies — ideal for batch pipelines, scripting, CI smoke checks, and DSP regression evaluation:
 
 ```bash
-cd web
-bun install
-bun run dev       # Start development server at http://localhost:5173/
-bun run check     # Run linting, TypeScript compiler, and architecture checks
-bun run build     # Build production bundle in web/dist/
+# Reference cancellation (single/multi-source, dual tracks, stacked mode)
+purivox mr <stage> <source>... <out.wav> [--strength 75] [--sigma auto|1|3|8|16] [--align|--no-align] [--stack] [--tracks vocal|backing|both] [--lang en_us]
+
+# YouTube / YouTube Music fetching & local cache
+purivox fetch <url-or-query> [--music] [--limit 10] [--pick N] [--cookies-browser <browser>] [--out <dir>]
+purivox fetch --list
+
+# End-to-end pipeline self-test
+purivox --selftest
+
+# Synthetic cancellation evaluation & phase-by-phase performance benchmark
+purivox eval
+purivox bench
 ```
 
-Static assets can be hosted on GitHub Pages or any standard static file host.
+CLI exit codes:
+- `0`: Success.
+- `2`: Validation or input error (missing file, output overwrites input, out-of-range parameter, zero matches across multiple sources).
+- `130`: Cooperative cancellation via `SIGINT` (`Ctrl+C`).
+- `1`: Unexpected runtime error.
+
+## Local Build & Packaging
+
+```bash
+# Run desktop app in development
+nsh run
+
+# Platform-backed visual / screenshot tests
+nsh test App.tsx --target linux
+nsh test App.tsx --target web --browser /usr/bin/google-chrome-stable
+
+# Package desktop & web targets
+nsh package --target linux --format deb        # also rpm, appimage
+nsh package --target macos
+nsh package --target windows
+nsh package --target web
+
+# Build release standalone CLI
+cargo build --release -p purivox-cli
+```

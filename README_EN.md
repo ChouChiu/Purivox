@@ -4,162 +4,195 @@
   <a href="README.md">简体中文</a> · <strong>English</strong>
 </p>
 
-**[▶ Use it in your browser](https://purivox.wwchun.top/)** (WebAssembly build, 100% local processing, audio never leaves your browser)
+**[▶ Use it in your browser](https://purivox.wwchun.top/)** (NSH Web build, 100% local processing, audio never leaves your device)
 
-Purivox is a reference-guided vocal isolation and backing cancellation tool designed for stage and live recordings. It is available as both a desktop application and a client-side WebAssembly web application, built with Python, PySide6, and PySide6-Fluent-Widgets. The core reference cancellation workflow takes a stage or live recording along with one or more reference song audio tracks:
+Purivox is a reference-guided vocal isolation and backing cancellation studio for stage and live recordings. Built with **Native Shell (NSH)** and a native **Rust DSP engine** (`purivox-dsp`), it ships as a native desktop application (Linux, macOS, Windows), a client-side Web build, and a standalone native CLI (`purivox`). The workflow is unified: provide a **stage / live recording** and one or more **song sources** played during it, and export the **live vocal** and/or reconstructed **backing**.
 
-- **Single Reference**: Automatically aligns and cancels the reference track. When the reference track and recording have comparable durations, global tempo and clock-drift corrections are applied over the full file; when the reference covers only a section, cancellation is performed within the matched segment.
-- **Cuts and Insertions**: Matches each continuous section of a source separately, recovering its position after stalls, cuts, or dancebreaks. Intervals without a credible match retain the original live audio.
-- **Multiple References**: Automatically identifies and locates candidate songs within the recording, rendering cancellation separately for each matched segment. Input file order does not affect matching.
-- **Stacked Cancellation**: With *Cancel every source* on, every source over the same stretch is cancelled layer by layer instead of only the best-scoring one, which is what a stage that played several backing tracks at once needs. A source that could not be matched is listed as unidentified and does not stop the rest.
+> **Terminology**: **Backing** is whatever portion of the song source the stage playback actually carried (including source vocals), not the song's studio instrumental (*accompaniment*). When exported, the backing track is rendered from the song source through the estimated stage transfer so it retains studio clarity rather than capture noise.
 
-Reference cancellation subtracts only the playback components that can be explained by the reference audio. It preserves live vocals, stage speech, audience reactions, and room acoustics that are absent from the studio reference. Performance depends on reference quality: severe clipping, heavy venue reverberation, differing musical arrangements, or mismatched song versions will degrade cancellation depth.
+- **Single Source**: Automatically aligns and cancels the song. When the source and recording have comparable durations (within 1.0 s), the whole-file path applies global tempo and clock-drift correction over the full length; when the source covers only a portion, cancellation runs on the matched segment.
+- **Cuts and Insertions**: Matches each continuous section separately, recovering alignment after stalls, cuts, or dancebreaks. Unmatched intervals keep the original live audio intact.
+- **Multiple Sources**: Locates every candidate song inside a long take and renders each matched segment independently. Input file order does not affect matching.
+- **Stacked Cancellation**: With *Cancel every source* enabled, overlapping sources over the same stretch are cancelled layer by layer instead of keeping only the highest-scoring one — designed for stages playing multiple backing tracks simultaneously. Unmatched sources are reported without blocking the rest.
 
-For blind two-track separation without reference audio, consider dedicated neural-network tools such as [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui). Purivox focuses on coherent reference cancellation.
+Reference cancellation removes only playback components explainable by the reference audio, preserving live vocals, stage speech, audience reactions, and venue ambience. Cancellation depth depends on reference accuracy; severe clipping, heavy venue reverberation, differing arrangements, or mismatched song versions will reduce quality.
+
+For blind two-track separation without reference audio, use dedicated neural tools such as [Ultimate Vocal Remover](https://github.com/Anjok07/ultimatevocalremovergui). Purivox focuses on coherent reference cancellation.
 
 ## Key Features
 
-- **Fluent UI**: Desktop interface built with PySide6-Fluent-Widgets supporting light, dark, and system themes.
-- **Internationalization**: Runtime switching across Simplified Chinese, Traditional Chinese, English, Japanese, and Korean.
-- **DSP Engine**: Global tempo estimation and pitch-preserving time stretching (WSOLA), sub-millisecond coarse alignment, local clock-drift tracking, and complex coherent transfer estimation.
-- **Timeline Management**: Multi-source fingerprint matching, candidate clustering, and interactive timeline segment editing.
-- **Memory Efficiency**: Chunked streaming processing (`BLOCK_FRAMES`), cooperative task cancellation, and atomic file replacements.
-- **Format Integrity**: Output files strictly retain the original sampling rate and format-appropriate bit depth, avoiding artificial upsampling.
-- **Review Tools**: In-app player for instant preview and comprehensive audio statistics.
-- **Release Checks**: Settings page checks GitHub Releases and displays changelogs without automated background updates.
-- **Crash Reporting**: Daily rotating log files; unhandled exceptions provide structured diagnostics and a preformatted issue submission workflow.
-- **Keyboard Shortcuts**: `Ctrl+O` to open files, `Ctrl+Return` to start, `F5` to identify songs, `Esc` to cancel, and `Ctrl+P` to toggle preview playback.
-- **Link Fetching**: Built-in downloader for YouTube and YouTube Music URLs with local deduplication caching.
-- **Isomorphic Core**: The desktop GUI, CLI, and WebAssembly browser build share the identical signal-processing pipeline.
+- **Native Multi-Platform UI (NSH)**: Built on Native Shell (NSH) with a Shadcn-inspired semantic design system (`DESIGN.md`), featuring light/dark/system themes, custom title bar, native application menus, and an adaptive single-/two-pane studio layout.
+- **Native Rust DSP Engine**: `crates/purivox-dsp` implements the complete pipeline in pure Rust (Symphonia decoding, Rubato sinc resampling, RealFFT, WSOLA pitch-preserving time stretch, Rayon block-parallel coherent cancellation), shared 100% across desktop, web, and CLI.
+- **Zero-Latency Synchronized A/B/Original Preview**: Lock-free multi-track `cpal` audio player switches instantaneously between **Live vocal**, **Backing**, and **Original stage** at the exact same sample frame.
+- **Visual Waveform & Interactive Timeline**: Displays the stage waveform envelope with overlaid clip blocks (full song, fragment, unmatched, manual), click-to-seek, inline range editing, clip toggles, and manual segment insertion.
+- **Memory-Efficient Streaming**: Processes long recordings in `BLOCK_FRAMES` (262,144-frame) chunks backed by memory-mapped temporary files (`memmap2` + `madvise`), with cooperative cancellation and atomic WAV output.
+- **Format Integrity**: Exports PCM WAV at the recording's native sample rate and format-appropriate bit depth (16-bit for 8/16-bit PCM inputs; 24-bit for 24/32-bit PCM, float, or lossy inputs) with zero artificial upsampling.
+- **5 Bundled Locales**: Instant runtime switching across Simplified Chinese, Traditional Chinese, English, Japanese, and Korean, updating the UI and native menus simultaneously.
+- **URL & Search Audio Fetching**: Built-in `yt-dlp` wrapper for YouTube and YouTube Music links/searches, browser cookie authentication, and local video-ID deduplicated caching; plus `wrapper-lite` integration for lossless Apple Music (ALAC) search and downloads using a securely stored `media-user-token`.
+- **Keyboard-First Workflow**: Single command registry with window-level shortcuts and full keyboard accessibility.
+
+## Performance Architecture
+
+`crates/purivox-dsp` replaces the legacy Python/NumPy/SciPy pipeline with native Rust:
+
+- **Block Parallelism**: Rayon parallelises ~45 s cancellation blocks (with ≥2 s cos²/sin² overlap-add) off the NSH engine thread.
+- **Low Memory Footprint**: Desktop targets map intermediate PCM buffers via `memmap2` and proactively release inactive pages (`MADV_DONTNEED`), eliminating Python/Qt runtime overhead.
+- **Tuned Numerical Kernels**: Unrolled 2×2 and 3×3 Hermitian `LDL^H` solvers, O(N) spectral smoothing, and 8192-phase Lanczos-3 drift warping.
+
+### Measured Performance & Regression Metrics (Rust `purivox-dsp` vs Legacy Python)
+
+On a 180 s 44.1 kHz stereo synthetic benchmark (`sigma=3, strength=75, align=true`, reproducible locally via `purivox bench`):
+
+| Phase | Rust (`purivox bench`) | Legacy Python (NumPy/SciPy) | Speedup |
+|---|---:|---:|---:|
+| Core cancellation (`processing`) | **2.129 s** | 4.864 s | **2.28×** |
+| Output statistics (`analyzing_output`) | **0.002 s** | 0.009 s | **4.50×** |
+| End-to-end total (`TOTAL`) | **3.511 s** | 6.028 s | **1.72×** (**>20×** vs legacy Pyodide/WASM) |
+
+Synthetic regression evaluation (`purivox eval`, `strength=100%, sigma=3`): `phase_correlated_stereo` **22.18 dB** depth (parity with Python baseline), `room_25ms` **13.82 dB** (vs 12.68 dB), `room_250ms` **7.96 dB** (vs 6.30 dB), and `unrelated_reference` **0.999996** preserved. Synthetic metrics serve as regression evidence only; real-world quality should be evaluated on live recordings.
 
 ## Installation
 
-### WebAssembly Browser Version
+### Web Build
 
-To use Purivox without local installation, visit the [WebAssembly browser build](https://purivox.wwchun.top/). It runs the same processing pipeline directly in your browser. Due to browser memory limits, it is best suited for short- to medium-length recordings; see [Browser Build (WebAssembly)](docs/en/web.md) for details.
+Use Purivox directly in your browser at [purivox.wwchun.top](https://purivox.wwchun.top/) with zero server uploads. See [Multi-Platform & Native CLI](docs/en/web.md) for details.
 
-### Desktop Binaries
+### Desktop Packages & Standalone CLI
 
-Prebuilt binaries are available on the [GitHub Releases page](https://github.com/ChouChiu/Purivox/releases/latest):
-- **Windows**: `Purivox.exe`
-- **Linux**: `.deb`, `.rpm`, or standalone archive `purivox-linux-x86_64.tar.gz`
-- **macOS**: `purivox-macos-arm64.tar.gz` (Apple Silicon) or `purivox-macos-x86_64.tar.gz` (Intel)
+Download prebuilt releases (with `SHA256SUMS`) from the [GitHub Releases page](https://github.com/ChouChiu/Purivox/releases/latest):
 
-All releases include `SHA256SUMS` checksum files. For macOS builds without an Apple developer signature, right-click `Purivox.app` in Finder and select "Open" on first launch.
+- **Linux**: `.deb`, `.rpm`, or `AppImage`
+- **macOS**: Apple Silicon / Intel app bundles
+- **Windows**: Desktop installer / binary
+- **Standalone CLI**: Native `purivox` binaries for each platform
+
+On macOS, if Gatekeeper warns about an unsigned app on first launch, right-click `Purivox.app` in Finder and choose **Open**.
 
 ### Running from Source
 
-Running from source requires [uv](https://docs.astral.sh/uv/). Python versions and dependencies are locked via `.python-version` and `uv.lock`:
+Requires **Rust** (Edition 2024 toolchain), **Bun**, and the **Native Shell CLI (`nsh` 0.9.0+)**. For URL fetching, `yt-dlp` (and optionally `ffmpeg`) should be on `PATH`.
 
 ```bash
-uv sync --locked
-```
+# Install frontend tooling (Biome)
+bun install --frozen-lockfile
 
-Launch the desktop interface:
+# Launch the native NSH desktop app
+nsh run
 
-```bash
-uv run --locked purivox
+# Build and run the native Rust CLI
+cargo run --release -p purivox-cli -- --help
 ```
 
 ## Desktop Usage
 
-### Vocal Isolation
+### Vocal Isolation Studio
 
-1. Open the **Vocal Isolation** page and select the stage or live recording.
-2. Add reference song tracks. A single track can be processed directly; multiple tracks are automatically matched across the recording. Pick several files at once, or use **Add folder** to bring in a whole directory (subfolders included) - cover art and playlists in it are skipped.
-3. For multiple tracks, click **Find songs** to inspect detected full songs, short segments, unassigned regions, and confidence scores.
-4. Verify the timeline. Double-click entries to adjust timestamps or source ranges, or uncheck clips to skip them.
-5. In **Export Options**, choose which stems to output: isolated live vocal, backing track, or both. The backing track is rendered from the reference track through the estimated transfer function, preserving studio reference quality while reflecting stage frequency response and levels.
-6. If the stage played several backing tracks at once (an instrumental under extra harmony or guide-vocal tracks), turn on **Cancel every source**: every source over one stretch is cancelled in turn instead of only the best-scoring one. Switching it discards the timeline, so run **Find songs** again.
-7. Adjust the removal strength and start processing. If live vocals sound thin or show audible pumping, reduce the strength setting or verify the reference track match.
+1. On **Home** or in the **Vocal Isolation** inspector rail, drop or browse for a **stage / live recording** (`Mod+O`), then add the **song sources** played in it (`Mod+Shift+O` or **Add folder**).
+2. For a single song, click **Isolate vocals** (`Mod+Enter`) directly. For multi-song takes, edits, or interludes, click **Find songs** (`F5`) first to inspect the visual waveform and segment list.
+3. Click any clip on the waveform bar to seek, uncheck rows to skip them, edit stage/source time ranges inline, or click **+ Add segment** for manual placements. Unmatched gaps preserve the original live recording.
+4. Choose to export **Live vocal**, **Backing**, or **Both**, adjust cancellation strength (default 75%), or toggle **Cancel every source** for stacked backing tracks.
+5. Play the result in the docked **Preview** deck (`Mod+P`), switch instantaneously between **Live vocal**, **Backing**, and **Original stage** (`Mod+Shift+A`), and inspect sample rate, bit depth, peak, and RMS in the telemetry strip.
 
-> **Note**: Use reference tracks that match the live arrangement as closely as possible. Pitch shifts, tempo variations, or modified edits reduce cancellation performance. Unmatched intervals retain the original live audio without truncation.
+### Keyboard Shortcuts
 
-### Fetching Reference Audio from URLs
+| Action | Shortcut |
+|---|---|
+| Open stage recording… | `Mod+O` (`Cmd` on macOS, `Ctrl` on Linux/Windows) |
+| Add song sources… | `Mod+Shift+O` |
+| Fetch audio… | `Mod+D` |
+| Find songs | `F5` |
+| Isolate vocals | `Mod+Enter` |
+| Cancel running job / close overlay | `Esc` |
+| Play / Pause preview | `Mod+P` |
+| Cycle A/B/Original preview track | `Mod+Shift+A` |
+| Toggle sidebar | `Mod+\` |
+| Switch Home / Studio / Settings | `Mod+1` / `Mod+2` / `Mod+3` |
+| Open Settings | `Mod+,` |
 
-The stage file row and reference track list include a **Fetch** button:
+### Fetching Reference Audio
 
-1. Paste a YouTube or YouTube Music URL, or search YouTube by keywords.
-2. Downloaded tracks are cached in the downloads list to prevent duplicate transfers.
-3. URLs with playlist parameters download only the target video, not the entire playlist.
-4. Select items and click **Use Selected** to populate the input fields.
+Click **Fetch…** (`Mod+D`) from the stage row or sources toolbar:
 
-If FFmpeg is present, downloads are converted to WAV; otherwise, original containers are preserved and read through the Qt Multimedia fallback decoder. Files are stored under `downloads/` in the application data directory.
+1. Paste a YouTube or YouTube Music URL, or search YouTube videos / YouTube Music songs by keyword.
+2. Downloaded tracks appear in the **Downloaded** tab with live filtering; repeated video IDs reuse the local cache automatically.
+3. Watch URLs carrying a playlist parameter fetch only the single video (`noplaylist`).
+4. For links requiring a signed-in session (members-only, age-gated, or bot checks), pick a browser under **Settings → Browser cookies** (and keyring backend on Linux).
 
-## Command-Line Usage
+When `ffmpeg` is available, fetched audio is extracted to WAV; otherwise the original container is kept and decoded natively by Symphonia.
 
-### Help and Version
+## Command-Line Usage (`purivox`)
 
-```bash
-uv run --locked purivox --version
-uv run --locked purivox --help
-uv run --locked purivox mr --help
-```
+The standalone CLI lives in `crates/purivox-cli`. When running from source, replace `purivox` with `cargo run --release -p purivox-cli --`.
 
-### Reference Cancellation
-
-Run standard reference cancellation with defaults:
-
-```bash
-uv run --locked purivox mr "stage.wav" "reference.wav" "output_vocal.wav"
-```
-
-Specify cancellation strength, analysis window, and enable alignment:
+### Help, Version & Self-Test
 
 ```bash
-uv run --locked purivox mr "stage.wav" "reference.wav" "output_vocal.wav" \
-  --strength 75 --sigma 8 --align
+purivox --version
+purivox --help
+purivox mr --help
+purivox --selftest
 ```
 
-Options:
+### Reference Cancellation (`mr`)
+
+```bash
+# Single source
+purivox mr "stage.wav" "source.wav" "output_vocal.wav"
+
+# Multiple sources, custom parameters, both tracks
+purivox mr "concert.m4a" "song_a.flac" "song_b.flac" "output_vocal.wav" \
+  --strength 75 --sigma 8 --align --tracks both --lang en_us
+```
 
 | Option | Values | Description |
-|---|---:|---|
+|---|---|---|
 | `--strength` | `0`–`100` | Cancellation strength (default: `75`) |
-| `--sigma` | `1`, `3`, `8`, `16` | Smoothing window in seconds (default: `1`) |
+| `--sigma` | `1`, `3`, `8`, `16` | Smoothing window in seconds (default: `1`; GUI uses `1`) |
 | `--align` / `--no-align` | Flag | Automatic alignment and drift correction (default: enabled) |
-| `--stack` / `--no-stack` | Flag | Cancel every source over a stretch, not only the best-scoring one (default: off) |
+| `--stack` / `--no-stack` | Flag | Cancel every overlapping source layer by layer (default: off) |
 | `--tracks` | `vocal`, `backing`, `both` | Tracks to export (default: `vocal`) |
-| `--lang` | `zh_cn`, `zh_tw`, `en_us`, `ja_jp`, `ko_kr` | Output progress language |
+| `--lang` | `zh_cn`, `zh_tw`, `en_us`, `ja_jp`, `ko_kr` | Console progress language |
 
-### Reference Download
+### Audio Fetching (`fetch`)
 
 ```bash
-uv run --locked purivox fetch "https://www.youtube.com/watch?v=..."   # Direct download
-uv run --locked purivox fetch "query" --limit 5                        # Search candidates
-uv run --locked purivox fetch "query" --pick 2                         # Download candidate #2
-uv run --locked purivox fetch --list                                  # List cached downloads
+purivox fetch "https://www.youtube.com/watch?v=..."   # Direct download
+purivox fetch "query" --limit 5                        # Search YouTube videos
+purivox fetch "song artist" --music                    # Search YouTube Music songs
+purivox fetch "query" --pick 2                         # Download candidate #2
+purivox fetch --list                                   # List cached downloads
 ```
 
-| Option | Values | Description |
-|---|---:|---|
-| `--out` | Path | Download cache directory (defaults to app data `downloads/`) |
-| `--limit` | Integer | Maximum search results (default: `10`) |
-| `--pick` | Integer | Pick result index to download (1-based) |
-| `--list` | Flag | List cached downloads |
+On success, the absolute file path is printed to stdout for piping into `purivox mr`.
 
-On success, the absolute path of the downloaded file is written to stdout for piping into `purivox mr`.
+### Evaluation & Benchmarks (`eval` / `bench`)
 
-## Technical Notes
+```bash
+purivox eval    # Synthetic cancellation depth & engine-selection regression suite
+purivox bench   # Phase-by-phase wall-time & peak RSS benchmark
+```
 
-- **Format Support**: libsndfile handles uncompressed and standard audio containers (WAV, FLAC, OGG). Other system formats are decoded via Qt Multimedia fallback.
-- **Sampling Rates and Bit Depths**: Processing runs entirely at the recording's native sample rate. Output PCM WAV files strictly preserve native sampling rate and appropriate bit depths (16-bit for 8-bit/16-bit inputs; 24-bit for 24-bit/32-bit float or lossy inputs) without artificial upsampling.
-- **File Safety**: Output paths cannot overwrite input files. Writes use temporary files and atomic replacement (`os.replace`) to prevent file corruption upon cancellation or failure.
-- **Cooperative Cancellation**: Tasks can be interrupted cleanly via `Ctrl+C` (CLI) or interface controls.
+## Input / Output Specifications
+
+- **Format Support**: Native Rust Symphonia decoding supports WAV, FLAC, MP3, AAC/M4A, OGG/Vorbis, Opus, AIFF, and WebM out of the box.
+- **Sample Rate & Bit Depth**: Processing runs at the recording's native sample rate. Output WAV files preserve that rate with 16-bit PCM for 8/16-bit inputs and 24-bit PCM for 24/32-bit, float, or lossy inputs.
+- **File Safety**: Output paths cannot overwrite input files. Writes use same-directory temp files followed by atomic replacement.
+- **Cooperative Cancellation**: CLI handles `Ctrl+C` (exit code `130`); the desktop/web app cancels cooperatively via `JobHandle.cancel()`.
 
 ## Technical Documentation
 
-Detailed architecture, DSP algorithms, and development references are documented in [docs/](docs/en/README.md):
+Architecture, DSP algorithms, and contributor guidelines live in [docs/en/](docs/en/README.md):
 
 - [Architecture and Data Flow](docs/en/architecture.md)
 - [Reference Cancellation](docs/en/reference-removal.md)
 - [Source Matching, the Timeline, and Segmented Rendering](docs/en/matching.md)
-- [Browser Build (WebAssembly)](docs/en/web.md)
+- [Multi-Platform Architecture and Native CLI](docs/en/web.md)
 - [Contributing](docs/en/CONTRIBUTING.md)
+- [Design System & UX Specification (DESIGN.md)](DESIGN.md)
 
 ## License and Acknowledgements
 
 - [Vocal-Extractor](https://github.com/IamYei/Vocal-Extractor): Conceptual inspiration for frequency-domain vocal cancellation.
 - [Ultimate Vocal Remover GUI](https://github.com/Anjok07/ultimatevocalremovergui): Benchmark tool for reference-free neural separation.
 
-Purivox is licensed under [AGPL-3.0-or-later](LICENSE). PySide6-Fluent-Widgets is licensed under GPLv3; verify upstream licensing requirements for commercial deployments.
+Purivox is licensed under [AGPL-3.0-or-later](LICENSE).

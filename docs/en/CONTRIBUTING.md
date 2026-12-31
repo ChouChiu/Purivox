@@ -4,137 +4,123 @@
   <a href="../CONTRIBUTING.md">简体中文</a> · <strong>English</strong>
 </p>
 
-This document outlines environment setup, architectural layering, code conventions, localization workflows, test verification, and CI/CD release procedures for the Purivox project.
+This guide covers local environment setup, architecture layering rules, Rust and TSX/NSH coding conventions, 5-locale i18n maintenance, verification gates, and release procedures.
 
-## Development Environment Setup
+## Environment Setup
 
-Purivox uses [uv](https://docs.astral.sh/uv/) for Python packaging and virtual environment management. Synchronize dependencies from the repository root:
-
-```bash
-uv sync --locked
-```
-
-The required Python version is pinned in `.python-version`. `uv` automatically manages the isolated environment.
-
-Verify local setup:
+Purivox is built with **Rust (Edition 2024)**, **Bun**, and the **Native Shell CLI (`nsh` 0.9.0+)**. After cloning, install the frontend tooling:
 
 ```bash
-uv run --locked purivox                                        # Launch desktop GUI
-QT_QPA_PLATFORM=offscreen uv run --locked purivox --selftest   # Headless pipeline smoke test
+bun install --frozen-lockfile
 ```
 
-Manage dependencies using `uv add <package>`, `uv add --dev <package>`, or `uv add --group deploy <package>`, committing updated `pyproject.toml` and `uv.lock` files together.
+Verify your local setup:
 
-Do not install external Qt Fluent components that export the `qfluentwidgets` namespace into this environment to prevent import conflicts.
+```bash
+nsh run                                          # Launch the native NSH desktop app
+bun run verify                                   # Biome + architecture gate + nsh check/build/test
+cargo test --workspace --release                 # Run pure Rust DSP & CLI tests
+cargo run --release -p purivox-cli -- --selftest # End-to-end pipeline self-test
+```
 
-## Architectural Layering Rules
+For URL fetching development or testing, ensure `yt-dlp` (and optionally `ffmpeg`) is on `PATH`.
 
-Dependencies must flow strictly top-to-bottom:
-- `src/shared/` serves as shared infrastructure and must never import from `app`, `entrypoints`, or `features/`;
-- Feature modules (`src/features/`) encapsulate pages, models, and domain pipelines; cross-feature imports are prohibited;
-- Orchestration shells (`src/app/` and `src/web/`) must never import from `entrypoints/`;
-- Shared algorithms, types, and constants must reside in `src/shared/`.
+## Architecture Layering Rules
 
-Import boundaries are enforced statically by `tests/test_architecture.py`.
+Dependencies flow strictly downward:
 
-## Code Conventions
+```text
+App.tsx ─▶ src/app/ ─▶ src/features/* ─▶ src/shared/ ─▶ ext/purivox-native ─▶ crates/purivox-dsp
+                             │                │                                       ▲
+                             └────▶ src/ui/ ◀─┘                                       │
+                                      │                                       crates/purivox-cli
+                                 nsh/base, nsh
+```
 
-### Python Conventions
+- `src/ui/` imports only `nsh`, `nsh/base`, and sibling `src/ui/` modules — never `shared`, `features/*`, `app`, or `App.tsx`.
+- `src/shared/` may import `src/ui/` and `purivox-native`, never `features/*`, `app`, or `App.tsx`.
+- `src/features/*` never import other features, `app`, `App.tsx`, or `nsh/base` directly (all interactive controls come from `src/ui/`).
+- `src/app/` never imports `App.tsx`.
+- `crates/purivox-dsp` has zero `nsh-*` dependencies; `ext/purivox-native` keeps its own `[workspace]` and is excluded from root `Cargo.toml` so `.nsh/rust/` builds never collide with the root workspace.
 
-- Modules declare `from __future__ import annotations` and include complete type annotations;
-- Task and configuration models use frozen slotted dataclasses (`@dataclass(frozen=True, slots=True)`), using `StrEnum` for fixed string sets;
-- Loggers are instantiated via `logging.getLogger(__name__)`; unhandled exceptions must not be suppressed silently;
-- Static analysis adheres to Ruff configurations (100 character line length, enforcing E, F, I, UP, B, SIM, and RUF rules).
+Frontend boundaries are statically enforced by `scripts/check-architecture.mjs` (`bun run arch`).
 
-### Qt Desktop Conventions
+## Coding Conventions
 
-- UI pages handle rendering and signal emission; background jobs are orchestrated via `app/job_presenter.py` and executed by `TaskRunner` in `shared/tasks.py`;
-- Cross-thread signal slots must be decorated with explicit types using `@Slot(<type>)`;
-- Prefer standard Qt components (e.g., `QAbstractTableModel` paired with Fluent `TableView`, `QNetworkAccessManager` for HTTP operations, `QSaveFile` for atomic disk writes);
-- Self-contained UI controls should be modularized within their respective feature packages.
+### Rust (`crates/`, `ext/`)
 
-### Audio and Memory Management
+- Rust Edition 2024; never `unwrap()`/`expect()` on fallible user I/O or external processes. Return structured errors from `crates/purivox-dsp/src/error.rs`.
+- Keep `cargo fmt --check` and `cargo clippy --workspace --all-targets -- -D warnings` completely clean.
+- Keep `ext/purivox-native` as a thin FFI wrapper: all heavy compute, disk I/O, and subprocesses must run inside `nsh_core::blocking(...)`, never on the NSH engine thread.
+- Derive `JsObject` / `PropEnum` (camelCase string unions) on all FFI DTOs so `.nsh/types/purivox-native.d.ts` stays accurate.
+- Poll `CancellationToken` regularly inside decode, resample, match, stretch, block-cancel, and write loops.
 
-- Long-audio processing must combine `create_pcm_audio` with streaming block loops (`shared.audio.BLOCK_FRAMES`), avoiding accumulating full-file arrays in system RAM;
-- Compute loops must invoke `CancellationToken.raise_if_cancelled()` regularly;
-- Audio outputs use `write_wav_atomic` for atomic disk persistence;
-- Output formats strictly preserve input sampling rates and format bit depths (16-bit for 8/16-bit PCM; 24-bit for float, lossy, or wider formats). Artificial upsampling is prohibited.
+### TSX, UI & Design System (`src/`, [DESIGN.md](../../DESIGN.md))
 
-### DSP Evolution Guidelines
+- **Tokens before values**: zero raw hex/RGBA colors, palette classes (`bg-zinc-*`), or arbitrary point literals (`p-[13px]`). Use semantic tokens from `theme.json` and the 4 pt spacing scale.
+- **Component boundary**: features always use `src/ui/` wrappers instead of importing `nsh/base` directly.
+- **Commands & shortcuts**: register window shortcuts once in `src/shared/commands.ts`, bind in `src/app/shortcuts.ts`, and mirror in `src/app/AppMenu.ts`.
+- **Accessibility & motion**: every interactive control requires a visible `focus-visible:` ring, icon-only buttons require `accessibilityLabel`, and motion follows `DESIGN.md` tokens while respecting `reduceMotion()`.
+- **Linting & formatting**: Biome recommended rules with tab indentation (`bun run lint` / `bun run format`); suppress inline with a reason rather than disabling rules globally.
 
-- Cancellation outputs must reconstruct solely from original mix audio; reference waveforms or their inversions must never be written directly to output files;
-- Algorithm changes require quantitative verification using `tools/eval_cancellation.py`, paired with comparative listening on live audio recordings.
+### Audio & DSP Guidelines
+
+- Output WAV files strictly preserve the stage recording's native sample rate and appropriate bit depth (16-bit for 8/16-bit PCM; 24-bit for 24/32-bit PCM, float, and lossy inputs) with zero artificial upsampling.
+- Stream long files in `BLOCK_FRAMES` (262,144) chunks, use `memmap2` + page release on desktop, and write atomically via same-directory temp files.
+- Evaluate DSP changes quantitatively with `purivox eval` and `purivox bench` (cancellation depth, engine choice, wall time, peak RSS) alongside comparative listening on real live recordings.
 
 ## Localization (i18n)
 
-Interface strings are maintained in Qt Linguist XML catalogs (`src/resources/i18n/*.ts`), compiled to binary `*.qm` files:
+Five static TypeScript catalogues (`zh_cn`, `zh_tw`, `en_us`, `ja_jp`, `ko_kr`) are bundled under `src/shared/i18n/`:
 
-```text
-src/resources/i18n/zh_cn.ts   src/resources/i18n/zh_cn.qm
-src/resources/i18n/zh_tw.ts   src/resources/i18n/zh_tw.qm
-src/resources/i18n/en_us.ts   src/resources/i18n/en_us.qm
-src/resources/i18n/ja_jp.ts   src/resources/i18n/ja_jp.qm
-src/resources/i18n/ko_kr.ts   src/resources/i18n/ko_kr.qm
-```
+1. **Key Parity**: Every added, renamed, or removed key must be updated across all five locales together.
+2. **Taiwanese Traditional Chinese**: `zh_tw` uses Taiwanese technical terms (`檔案`, `取樣率`, `辨識`, `資料夾`, `位元深度`), never automated character conversion from `zh_cn`.
+3. **Canonical Lexicon**: Preserve the four product terms (*stage / live recording*, *song source*, *live vocal*, *backing* — backing ≠ accompaniment).
+4. **Decoupled Progress**: Rust emits untranslated `(key, values)` progress events that the NSH UI and CLI translate locally.
 
-1. **Key Organization**: Catalogs index strings by semantic context keys. Reuse existing keys whenever possible.
-2. **Traditional Chinese Usage**: `zh_tw` strictly follows Taiwanese technological conventions (e.g., 檔案, 取樣率, 辨識, 快取).
-3. **Compilation**: After editing any `.ts` file, recompile `.qm` files and commit both formats:
+## Local Verification
+
+Run the full verification suite before opening a PR or committing:
 
 ```bash
-for locale in zh_cn zh_tw en_us ja_jp ko_kr; do
-  uv run --locked pyside6-lrelease "src/resources/i18n/$locale.ts" \
-    -qm "src/resources/i18n/$locale.qm"
-done
+# Frontend + NSH gate (Biome + architecture + nsh check + nsh build + nsh test)
+bun run verify
+
+# Rust formatting, lints, and release tests
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --release
+
+# CLI self-test, DSP evaluation, and performance benchmark
+cargo run --release -p purivox-cli -- --selftest
+cargo run --release -p purivox-cli -- eval
+cargo run --release -p purivox-cli -- bench
 ```
 
-4. **Catalog Parity**: Test suites verify that all five language catalogs maintain identical key sets and current `.qm` binaries.
-
-## Packaging Declarations
-
-A new top-level package under `src/` has to be added to `[tool.hatch.build.targets.wheel] packages` in `pyproject.toml`, or the wheel silently leaves it out; `tests/test_packaging.py` checks that list against the source tree.
-
-The standalone executables are built by PyInstaller from `deployment/purivox.spec`, which collects every top-level package under `src/` by itself, so they need no registration. A module reached only through `importlib` still has to be named in the spec's `hiddenimports`. Such a miss only shows when the frozen program first reaches it, which is why CI runs every platform's build through `deployment/smoke.sh` (the GUI, then one CLI cancellation).
-
-## Local Verification Workflow
-
-Run all automated checks before submitting pull requests (Qt tests require an offscreen platform):
+For platform-rendered visual/screenshot tests:
 
 ```bash
-uv run --locked ruff check src tests
-uv run --locked ruff format --check src tests
-QT_QPA_PLATFORM=offscreen uv run --locked pytest
-QT_QPA_PLATFORM=offscreen uv run --locked purivox --selftest
-uv build
+nsh test App.tsx --target linux
+nsh test App.tsx --target web --browser /usr/bin/google-chrome-stable
 ```
 
-To run the intensive 15-minute benchmark checking long-audio memory retention and seam continuity:
-
-```bash
-QT_QPA_PLATFORM=offscreen uv run --locked pytest tests/benchmarks --runslow
-```
-
-When modifying documentation, ensure all links and bilingual translation pairings validate:
-
-```bash
-QT_QPA_PLATFORM=offscreen uv run --locked pytest tests/test_documentation.py
-```
+When editing docs, verify that `README.md` / `README_EN.md` and `docs/` / `docs/en/` remain paired file-for-file with zero broken internal links.
 
 ## Commit Conventions
 
-- **Commit Subject**: Format as `type(scope): description` in lowercase imperative prose without trailing periods. Standard types: `feat`, `fix`, `perf`, `refactor`, `docs`, `ci`, `build`, `chore`.
-- **Commit Body**: Explain the motivation, technical constraints, and alternative approaches considered, wrapped at 80 characters.
-- **Changelog**: User-facing improvements must be documented in both English and Chinese under the current version section in `CHANGELOG.md`.
+- **Subject**: `type(scope): description` (imperative, lowercase, no trailing period). Types: `feat`, `fix`, `perf`, `refactor`, `docs`, `ci`, `build`, `chore`; scopes: `dsp`, `ui`, `native`, `cli`, `audio`, `i18n`, `isolation`, `settings`, `shared`, `release`.
+- **Body**: Prose wrapped at 80 columns explaining context, constraints, and trade-offs.
+- **Changelog**: User-facing changes update `CHANGELOG.md` with bilingual entries.
 
-## Release Procedures (Maintainers)
+## Release Process (Maintainers)
 
-1. Update `__version__` in `src/app/version.py`;
-2. Add a new release section at the top of `CHANGELOG.md`: `## v<version> — <date>`;
-3. Commit and push an annotated git tag:
+1. Bump the version consistently in `nsh.json`, `package.json`, and the Rust crate manifests (`crates/`, `ext/`).
+2. Add a matching `## v<version> — <date>` section to the top of `CHANGELOG.md`.
+3. Commit and push an annotated tag:
 
 ```bash
-git tag -a v1.0.0 -m "Purivox v1.0.0"
+git tag -a v2.0.0 -m "Purivox v2.0.0"
 git push origin main --follow-tags
 ```
 
-GitHub Actions executes the release workflow in `release.yml`, running quality checks, compiling cross-platform standalone binaries (Linux, Windows, macOS arm64/x86_64), and publishing release artifacts with SHA256 sums. AUR packages (`deployment/aur/`) are updated and published manually via `deployment/aur/publish.sh` following release publication.
+GitHub Actions (`release.yml`) runs the full verification gates, packages Desktop and Web builds via `nsh package`, builds standalone `purivox` CLI binaries, and publishes release artifacts with `SHA256SUMS`.
