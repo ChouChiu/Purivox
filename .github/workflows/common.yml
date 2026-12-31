@@ -22,8 +22,8 @@ defaults:
     shell: bash
 
 jobs:
-  quality:
-    name: Quality gates
+  quality-rust:
+    name: Quality gates (Rust)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
 
@@ -48,7 +48,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends \
-            libasound2-dev libgtk-4-dev pkg-config
+            libasound2-dev pkg-config
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -57,21 +57,8 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
         with:
-          bun-version: "1.4.5"
-
-      - name: Install nsh CLI
-        run: |
-          if ! command -v nsh >/dev/null 2>&1 || [[ "$(nsh --version)" != *"$NSH_VERSION"* ]]; then
-            cargo install nsh-cli --version "$NSH_VERSION" --locked
-          fi
-          nsh --version
-
-      - name: Prepare test output directory
-        run: mkdir -p test-results
+          cache-on-failure: true
 
       - name: Rust format check
         id: rust-fmt
@@ -88,6 +75,72 @@ jobs:
       - name: CLI self-test
         id: cli-selftest
         run: cargo run --release --bin purivox -- --selftest
+
+      - name: Write summary
+        if: ${{ always() }}
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
+          ## Rust quality summary
+
+          | Check | Result |
+          |---|---|
+          | Job | `${{ job.status }}` |
+          | Cargo fmt | `${{ steps.rust-fmt.outcome }}` |
+          | Cargo clippy | `${{ steps.rust-clippy.outcome }}` |
+          | Cargo test | `${{ steps.rust-tests.outcome }}` |
+          | CLI self-test | `${{ steps.cli-selftest.outcome }}` |
+          MARKDOWN
+
+  quality-nsh:
+    name: Quality gates (NSH)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libasound2-dev libgtk-4-dev pkg-config
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ext/purivox-native -> target
+          cache-on-failure: true
+
+      - name: Cache nsh CLI
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/nsh
+            ~/.cargo/bin/nsh.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-${{ env.NSH_VERSION }}
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Install nsh CLI
+        run: |
+          if ! command -v nsh >/dev/null 2>&1 || [[ "$(nsh --version)" != *"$NSH_VERSION"* ]]; then
+            cargo install nsh-cli --version "$NSH_VERSION" --locked
+          fi
+          nsh --version
+
+      - name: Prepare test output directory
+        run: mkdir -p test-results
 
       - name: Install Bun dependencies
         run: bun install --frozen-lockfile
@@ -126,15 +179,11 @@ jobs:
         if: ${{ always() }}
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<'MARKDOWN'
-          ## Quality summary
+          ## NSH quality summary
 
           | Check | Result |
           |---|---|
           | Job | `${{ job.status }}` |
-          | Cargo fmt | `${{ steps.rust-fmt.outcome }}` |
-          | Cargo clippy | `${{ steps.rust-clippy.outcome }}` |
-          | Cargo test | `${{ steps.rust-tests.outcome }}` |
-          | CLI self-test | `${{ steps.cli-selftest.outcome }}` |
           | Biome | `${{ steps.biome.outcome }}` |
           | Architecture | `${{ steps.arch.outcome }}` |
           | NSH check | `${{ steps.nsh-check.outcome }}` |
@@ -144,9 +193,9 @@ jobs:
 
   build-web:
     name: Package Web
-    needs: quality
+    needs: [quality-rust, quality-nsh]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
@@ -167,6 +216,19 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ext/purivox-native -> target
+          cache-on-failure: true
+
+      - name: Cache nsh CLI
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/nsh
+            ~/.cargo/bin/nsh.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-${{ env.NSH_VERSION }}
 
       - name: Install nsh CLI
         run: |
@@ -249,9 +311,9 @@ jobs:
 
   build-linux:
     name: Package Linux
-    needs: quality
+    needs: [quality-rust, quality-nsh]
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
@@ -270,6 +332,19 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ext/purivox-native -> target
+          cache-on-failure: true
+
+      - name: Cache nsh CLI
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/nsh
+            ~/.cargo/bin/nsh.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-${{ env.NSH_VERSION }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -317,9 +392,9 @@ jobs:
 
   build-windows:
     name: Package Windows
-    needs: quality
+    needs: [quality-rust, quality-nsh]
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 45
 
     steps:
       - name: Checkout code
@@ -332,6 +407,19 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ext/purivox-native -> target
+          cache-on-failure: true
+
+      - name: Cache nsh CLI
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/nsh
+            ~/.cargo/bin/nsh.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-${{ env.NSH_VERSION }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -376,9 +464,9 @@ jobs:
 
   build-macos:
     name: Package macOS ${{ matrix.arch }}
-    needs: quality
+    needs: [quality-rust, quality-nsh]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -399,6 +487,19 @@ jobs:
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            ext/purivox-native -> target
+          cache-on-failure: true
+
+      - name: Cache nsh CLI
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/nsh
+            ~/.cargo/bin/nsh.exe
+          key: ${{ runner.os }}-${{ runner.arch }}-nsh-${{ env.NSH_VERSION }}
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
