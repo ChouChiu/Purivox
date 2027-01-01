@@ -50,6 +50,8 @@ function clipAccessibleName(clip: TimelineClip, index: number): string {
 	return `${index + 1}. ${name} (${formatClock(clip.stageStart)} - ${formatClock(clip.stageEnd)})`;
 }
 
+const envelopeCache = new WeakMap<WaveformPeaks, Map<number, EnvelopeBar[]>>();
+
 function sampleEnvelope(
 	peaks: WaveformPeaks | null,
 	targetBars: number,
@@ -57,6 +59,10 @@ function sampleEnvelope(
 	if (!peaks || peaks.maxs.length === 0) return [];
 	const len = peaks.maxs.length;
 	const count = Math.min(len, Math.max(48, targetBars));
+	let byCount = envelopeCache.get(peaks);
+	const cached = byCount?.get(count);
+	if (cached) return cached;
+
 	const raw: { peak: number; rms: number }[] = [];
 	let maxPeak = 0;
 
@@ -87,7 +93,7 @@ function sampleEnvelope(
 	}
 
 	const norm = maxPeak > 0.02 ? 1 / maxPeak : 1;
-	return raw.map(({ peak, rms }) => {
+	const result = raw.map(({ peak, rms }) => {
 		const pNorm = Math.min(1, peak * norm);
 		const rNorm = Math.min(pNorm, rms * norm);
 		const pCurved = pNorm > 0 ? pNorm ** 0.82 : 0;
@@ -109,6 +115,16 @@ function sampleEnvelope(
 			),
 		};
 	});
+
+	if (!byCount) {
+		byCount = new Map();
+		envelopeCache.set(peaks, byCount);
+	}
+	if (byCount.size > 8) {
+		byCount.clear();
+	}
+	byCount.set(count, result);
+	return result;
 }
 
 /**
@@ -434,19 +450,19 @@ export function WaveformCanvas() {
 												const gStep = usableW / ghostBars.length;
 												const gW = Math.max(1.2, Math.min(3.5, gStep * 0.64));
 												const gRad = gW / 2;
+												const gHalfDiff = (gStep - gW) / 2;
 												ctx.fillStyle = token("wave-stage");
 												ctx.globalAlpha = 0.22;
+												ctx.beginPath();
 												for (let i = 0; i < ghostBars.length; i++) {
 													const barH = Math.max(
 														2,
 														Math.min(height - 8, ghostBars[i].peakPt),
 													);
-													const x = padX + i * gStep + (gStep - gW) / 2;
-													const y = midY - barH / 2;
-													ctx.beginPath();
-													ctx.roundRect(x, y, gW, barH, gRad);
-													ctx.fill();
+													const x = padX + i * gStep + gHalfDiff;
+													ctx.roundRect(x, midY - barH / 2, gW, barH, gRad);
 												}
+												ctx.fill();
 											}
 										}
 
@@ -456,33 +472,84 @@ export function WaveformCanvas() {
 										);
 										if (bars.length === 0) return;
 
-										const step = usableW / bars.length;
+										const n = bars.length;
+										const step = usableW / n;
 										const barW = Math.max(1.5, Math.min(3.8, step * 0.68));
+										const halfDiff = (step - barW) / 2;
 										const radius = barW / 2;
+										const maxH = height - 8;
 										const waveColor = token(activeWaveColorToken());
 										const headFrac = studioStore.playerLoaded()
 											? playheadPct() / 100
 											: -1;
+										const splitIdx =
+											headFrac < 0
+												? 0
+												: Math.max(
+														0,
+														Math.min(n, Math.floor(headFrac * n + 0.5)),
+													);
 
+										// Batch fills into <=4 paths instead of 2*N separate beginPath/fill calls.
 										ctx.fillStyle = waveColor;
-										for (let i = 0; i < bars.length; i++) {
-											const barFrac = (i + 0.5) / bars.length;
-											const played = headFrac >= 0 && barFrac <= headFrac;
-											const x = padX + i * step + (step - barW) / 2;
 
-											const peakH = Math.max(
-												3,
-												Math.min(height - 8, bars[i].peakPt),
-											);
-											ctx.globalAlpha = played ? 0.45 : 0.28;
+										if (splitIdx > 0) {
+											ctx.globalAlpha = 0.45;
 											ctx.beginPath();
-											ctx.roundRect(x, midY - peakH / 2, barW, peakH, radius);
+											for (let i = 0; i < splitIdx; i++) {
+												const peakH = Math.max(
+													3,
+													Math.min(maxH, bars[i].peakPt),
+												);
+												const x = padX + i * step + halfDiff;
+												ctx.roundRect(x, midY - peakH / 2, barW, peakH, radius);
+											}
 											ctx.fill();
 
-											const rmsH = Math.max(2, Math.min(peakH, bars[i].rmsPt));
-											ctx.globalAlpha = played ? 0.94 : 0.62;
+											ctx.globalAlpha = 0.94;
 											ctx.beginPath();
-											ctx.roundRect(x, midY - rmsH / 2, barW, rmsH, radius);
+											for (let i = 0; i < splitIdx; i++) {
+												const peakH = Math.max(
+													3,
+													Math.min(maxH, bars[i].peakPt),
+												);
+												const rmsH = Math.max(
+													2,
+													Math.min(peakH, bars[i].rmsPt),
+												);
+												const x = padX + i * step + halfDiff;
+												ctx.roundRect(x, midY - rmsH / 2, barW, rmsH, radius);
+											}
+											ctx.fill();
+										}
+
+										if (splitIdx < n) {
+											ctx.globalAlpha = 0.28;
+											ctx.beginPath();
+											for (let i = splitIdx; i < n; i++) {
+												const peakH = Math.max(
+													3,
+													Math.min(maxH, bars[i].peakPt),
+												);
+												const x = padX + i * step + halfDiff;
+												ctx.roundRect(x, midY - peakH / 2, barW, peakH, radius);
+											}
+											ctx.fill();
+
+											ctx.globalAlpha = 0.62;
+											ctx.beginPath();
+											for (let i = splitIdx; i < n; i++) {
+												const peakH = Math.max(
+													3,
+													Math.min(maxH, bars[i].peakPt),
+												);
+												const rmsH = Math.max(
+													2,
+													Math.min(peakH, bars[i].rmsPt),
+												);
+												const x = padX + i * step + halfDiff;
+												ctx.roundRect(x, midY - rmsH / 2, barW, rmsH, radius);
+											}
 											ctx.fill();
 										}
 										ctx.globalAlpha = 1;

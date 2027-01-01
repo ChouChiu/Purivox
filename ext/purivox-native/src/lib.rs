@@ -48,6 +48,7 @@ pub use types::{
     AudioProbe, AudioStats, CachedTrack, ClipKind, CookieBrowser, CookieKeyring,
     DownloadToolsStatus, IsolationJobParams, IsolationResult, OutputTracks, PlaybackState,
     ProgressEvent, StageAnalysis, TimelineClip, TrackInfo, TrackSlot, WaveformPeaks,
+    WorkerBlockRequest,
 };
 
 /// Exports Purivox native modules and classes under `purivox-native`.
@@ -383,24 +384,161 @@ fn media_token_store() -> MediaUserTokenStore {
     MediaUserTokenStore::new(root.join("secrets"))
 }
 
+mod web_workers {
+    use std::cell::RefCell;
+
+    use nsh_core::prelude::Callback;
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+    use crate::types::WorkerBlockRequest;
+
+    pub(crate) type BlockReply = (u32, Result<Vec<u8>, String>);
+
+    #[derive(Default)]
+    struct PoolState {
+        concurrency: usize,
+        dispatch: Option<Callback<WorkerBlockRequest>>,
+        next_id: u32,
+        active_tx: Option<UnboundedSender<BlockReply>>,
+    }
+
+    thread_local! {
+        static POOL: RefCell<PoolState> = RefCell::new(PoolState::default());
+    }
+
+    pub(crate) fn set_pool(concurrency: u32, dispatch: Callback<WorkerBlockRequest>) {
+        POOL.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.concurrency = (concurrency as usize).clamp(1, 32);
+            st.dispatch = Some(dispatch);
+        });
+    }
+
+    pub(crate) fn clear_pool() {
+        POOL.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.concurrency = 0;
+            st.dispatch = None;
+            st.active_tx = None;
+        });
+    }
+
+    pub(crate) fn complete_block(id: u32, result: Vec<u8>) {
+        POOL.with(|cell| {
+            if let Some(tx) = cell.borrow().active_tx.as_ref() {
+                let _ = tx.send((id, Ok(result)));
+            }
+        });
+    }
+
+    pub(crate) fn fail_block(id: u32, error: String) {
+        POOL.with(|cell| {
+            if let Some(tx) = cell.borrow().active_tx.as_ref() {
+                let _ = tx.send((id, Err(error)));
+            }
+        });
+    }
+
+    pub(crate) fn notify_cancelled() {
+        POOL.with(|cell| {
+            if let Some(tx) = cell.borrow().active_tx.as_ref() {
+                let _ = tx.send((0, Err("cancelled".to_owned())));
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn begin_session() -> Option<(usize, UnboundedReceiver<BlockReply>)> {
+        POOL.with(|cell| {
+            let mut st = cell.borrow_mut();
+            if st.concurrency <= 1 || st.dispatch.is_none() {
+                return None;
+            }
+            let (tx, rx) = unbounded_channel();
+            st.active_tx = Some(tx);
+            Some((st.concurrency, rx))
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn end_session() {
+        POOL.with(|cell| {
+            cell.borrow_mut().active_tx = None;
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn dispatch_block(payload: Vec<u8>) -> Option<u32> {
+        POOL.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.dispatch.as_ref()?;
+            st.next_id = st.next_id.wrapping_add(1).max(1);
+            let id = st.next_id;
+            if let Some(cb) = st.dispatch.as_ref() {
+                cb.post(WorkerBlockRequest { id, payload });
+            }
+            Some(id)
+        })
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
-const WEB_YIELD_FRAME: Duration = Duration::from_millis(16);
+const WEB_YIELD_SLICE: Duration = Duration::from_millis(1);
+
+#[cfg(target_arch = "wasm32")]
+const WEB_YIELD_MIN_INTERVAL: Duration = Duration::from_millis(32);
 
 #[cfg(target_arch = "wasm32")]
 struct WebProgressYield {
     queue: Arc<Mutex<Vec<DspProgressEvent>>>,
     on_progress: Callback<ProgressEvent>,
+    last_yield: Instant,
+    worker_concurrency: usize,
+    worker_rx: Option<tokio::sync::mpsc::UnboundedReceiver<web_workers::BlockReply>>,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl WebProgressYield {
-    fn flush(&self) {
+    fn new(
+        queue: Arc<Mutex<Vec<DspProgressEvent>>>,
+        on_progress: Callback<ProgressEvent>,
+        use_workers: bool,
+    ) -> Self {
+        let (worker_concurrency, worker_rx) = if use_workers {
+            match web_workers::begin_session() {
+                Some((conc, rx)) => (conc, Some(rx)),
+                None => (1, None),
+            }
+        } else {
+            (1, None)
+        };
+        Self {
+            queue,
+            on_progress,
+            last_yield: Instant::now(),
+            worker_concurrency,
+            worker_rx,
+        }
+    }
+
+    fn flush(&self) -> bool {
         let events = {
             let mut guard = self.queue.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *guard)
         };
         if let Some(last) = events.into_iter().last() {
             self.on_progress.post(last.into());
+            return true;
+        }
+        false
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for WebProgressYield {
+    fn drop(&mut self) {
+        if self.worker_rx.is_some() {
+            web_workers::end_session();
         }
     }
 }
@@ -408,8 +546,24 @@ impl WebProgressYield {
 #[cfg(target_arch = "wasm32")]
 impl purivox_dsp::shared::AsyncYield for WebProgressYield {
     async fn yield_now(&mut self) {
-        self.flush();
-        timer(WEB_YIELD_FRAME).await;
+        let flushed = self.flush();
+        if flushed || self.last_yield.elapsed() >= WEB_YIELD_MIN_INTERVAL {
+            timer(WEB_YIELD_SLICE).await;
+            self.last_yield = Instant::now();
+        }
+    }
+
+    fn block_concurrency(&self) -> usize {
+        self.worker_concurrency
+    }
+
+    fn submit_block(&mut self, payload: Vec<u8>) -> Option<u32> {
+        web_workers::dispatch_block(payload)
+    }
+
+    async fn next_completed_block(&mut self) -> Option<(u32, Result<Vec<u8>, String>)> {
+        let rx = self.worker_rx.as_mut()?;
+        rx.recv().await
     }
 }
 
@@ -450,7 +604,7 @@ async fn run_blocking<T: Send + 'static>(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        timer(WEB_YIELD_FRAME).await;
+        timer(WEB_YIELD_SLICE).await;
         Ok(f())
     }
 }
@@ -466,7 +620,7 @@ async fn run_blocking_result<T: Send + 'static>(
     }
     #[cfg(target_arch = "wasm32")]
     {
-        timer(WEB_YIELD_FRAME).await;
+        timer(WEB_YIELD_SLICE).await;
         f()
     }
 }
@@ -489,6 +643,7 @@ impl JobHandle {
     /// Requests cooperative cancellation of any job using this handle.
     pub fn cancel(&self) {
         self.token.cancel();
+        web_workers::notify_cancelled();
     }
 
     /// Whether cancellation has been requested on this handle.
@@ -598,9 +753,51 @@ impl Purivox {
             .ok_or_else(|| format!("virtual file not found: {path}"))
     }
 
+    /// Returns the byte length of a registered virtual file without copying its contents.
+    pub fn virtual_file_size(path: String) -> Option<u64> {
+        purivox_dsp::shared::virtual_file_len(Path::new(&path))
+    }
+
+    /// Reads a slice `[offset..offset+length)` from a registered virtual file so Web
+    /// callers can stream large WAVs without cloning the entire buffer in wasm32 heap.
+    pub fn read_virtual_file_chunk(
+        path: String,
+        offset: u32,
+        length: u32,
+    ) -> Result<Vec<u8>, String> {
+        let arc = purivox_dsp::shared::read_virtual_file(Path::new(&path))
+            .ok_or_else(|| format!("virtual file not found: {path}"))?;
+        let start = (offset as usize).min(arc.len());
+        let end = start.saturating_add(length as usize).min(arc.len());
+        Ok(arc[start..end].to_vec())
+    }
+
     /// Removes an entry from the DSP virtual file store, returning whether it existed.
     pub fn remove_virtual_file(path: String) -> bool {
         purivox_dsp::shared::remove_virtual_file(Path::new(&path))
+    }
+
+    /// Registers a multi-threaded browser Web Worker pool for parallel DSP block execution.
+    pub fn set_web_worker_pool(
+        concurrency: u32,
+        #[args(request)] on_dispatch: Callback<WorkerBlockRequest>,
+    ) {
+        web_workers::set_pool(concurrency, on_dispatch);
+    }
+
+    /// Unregisters the browser Web Worker pool, falling back to single-threaded execution.
+    pub fn clear_web_worker_pool() {
+        web_workers::clear_pool();
+    }
+
+    /// Delivers a completed binary cancel-block response (`PVR1`) from a browser Web Worker.
+    pub fn complete_web_worker_block(id: u32, result: Vec<u8>) {
+        web_workers::complete_block(id, result);
+    }
+
+    /// Reports a worker failure for a dispatched DSP block.
+    pub fn fail_web_worker_block(id: u32, error: String) {
+        web_workers::fail_block(id, error);
     }
 
     /// Validates job parameters and paths, returning `null` when valid or an i18n error key.
@@ -701,7 +898,7 @@ impl Purivox {
             let cb = move |ev: DspProgressEvent| {
                 cb_queue.lock().unwrap_or_else(|p| p.into_inner()).push(ev);
             };
-            let mut yielder = WebProgressYield { queue, on_progress };
+            let mut yielder = WebProgressYield::new(queue, on_progress, false);
             let res = dsp_analyze_stage_async(&job, &token, &cb, &mut yielder)
                 .await
                 .map(Into::into)
@@ -760,7 +957,7 @@ impl Purivox {
             let cb = move |ev: DspProgressEvent| {
                 cb_queue.lock().unwrap_or_else(|p| p.into_inner()).push(ev);
             };
-            let mut yielder = WebProgressYield { queue, on_progress };
+            let mut yielder = WebProgressYield::new(queue, on_progress, true);
             let mut res = dsp_run_isolation_job_async(&job, analysis, &token, &cb, &mut yielder)
                 .await
                 .map_err(|e| e.to_string())?;

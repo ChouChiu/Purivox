@@ -1,6 +1,7 @@
 import { expect, test } from "nsh/test";
 import { setNativeAdapter } from "./nativeClient";
 import { createWebAudioPlayer } from "./webAudioPlayer";
+import { encodeAudioBufferToWav } from "./webBridge";
 
 interface FakeParam {
 	value: number;
@@ -179,6 +180,119 @@ test("webAudioPlayer handles loadTracks, play, seek, A/B crossfade, loop, volume
 		player.dispose();
 		expect(closed).toBe(true);
 	} finally {
+		setNativeAdapter(null);
+		if (previousAudioContext === undefined) {
+			delete g.AudioContext;
+		} else {
+			g.AudioContext = previousAudioContext;
+		}
+	}
+});
+
+test("webAudioPlayer streams PCM WAV via chunked VFS without full-file readVirtualFile or decodeAudioData", async () => {
+	const g = globalThis as unknown as { AudioContext?: unknown };
+	const previousAudioContext = g.AudioContext;
+
+	const left = new Float32Array([0, 0.5, -0.5, 0.25]);
+	const right = new Float32Array([0, -0.25, 0.75, -0.5]);
+	const wav24 = encodeAudioBufferToWav([left, right], 48_000, 24);
+	let fullReads = 0;
+	let decodeCalls = 0;
+	let chunkReads = 0;
+
+	class ChunkAudioContext {
+		currentTime = 0;
+		destination = { kind: "destination" };
+		resume() {
+			return Promise.resolve();
+		}
+		close() {
+			return Promise.resolve();
+		}
+		decodeAudioData() {
+			decodeCalls += 1;
+			throw new Error("should not call decodeAudioData for standard PCM WAV");
+		}
+		createBuffer(channels: number, length: number, sampleRate: number) {
+			const data = Array.from(
+				{ length: channels },
+				() => new Float32Array(length),
+			);
+			return {
+				duration: length / sampleRate,
+				numberOfChannels: channels,
+				sampleRate,
+				length,
+				getChannelData(c: number) {
+					return data[c];
+				},
+			};
+		}
+		createGain() {
+			return {
+				gain: makeFakeParam(1),
+				connect() {},
+				disconnect() {},
+			};
+		}
+		createBufferSource() {
+			return {
+				buffer: null,
+				loop: false,
+				loopStart: 0,
+				loopEnd: 0,
+				connect() {},
+				disconnect() {},
+				start() {},
+				stop() {},
+			};
+		}
+	}
+
+	g.AudioContext = ChunkAudioContext;
+	setNativeAdapter({
+		purivox: {
+			virtualFileSize(path: string): number | null {
+				return path === "stage.wav" || path === "vocal.wav"
+					? wav24.byteLength
+					: null;
+			},
+			readVirtualFileChunk(
+				_path: string,
+				offset: number,
+				length: number,
+			): Uint8Array {
+				chunkReads += 1;
+				return wav24.subarray(
+					offset,
+					Math.min(wav24.byteLength, offset + length),
+				);
+			},
+			readVirtualFile(): Uint8Array {
+				fullReads += 1;
+				return wav24;
+			},
+		},
+	});
+
+	const player = createWebAudioPlayer();
+	try {
+		const first = await player.loadTracks("stage.wav", null, null);
+		expect(first.loaded).toBe(true);
+		expect(first.availableTracks).toEqual(["stage"]);
+		expect(fullReads).toBe(0);
+		expect(decodeCalls).toBe(0);
+		const readsAfterStage = chunkReads;
+		expect(readsAfterStage).toBeGreaterThan(0);
+
+		// Reloading with the same stage + new vocal must reuse stage with zero stage reads.
+		const second = await player.loadTracks("stage.wav", "vocal.wav", null);
+		expect(second.availableTracks).toEqual(["stage", "vocal"]);
+		expect(fullReads).toBe(0);
+		expect(decodeCalls).toBe(0);
+		expect(chunkReads).toBe(readsAfterStage * 2);
+	} finally {
+		player.dispose();
 		setNativeAdapter(null);
 		if (previousAudioContext === undefined) {
 			delete g.AudioContext;

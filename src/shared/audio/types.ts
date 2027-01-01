@@ -217,6 +217,11 @@ export interface AudioPlayerLike {
 	dispose(): void;
 }
 
+export interface WorkerBlockRequest {
+	id: number;
+	payload: Uint8Array;
+}
+
 export interface PurivoxApi {
 	version(): string;
 	setLogLevel?(level: string): void;
@@ -236,7 +241,20 @@ export interface PurivoxApi {
 	revealPath?(path: string): Promise<void>;
 	registerVirtualFile?(path: string, bytes: Uint8Array): void;
 	readVirtualFile?(path: string): Uint8Array;
+	virtualFileSize?(path: string): number | null;
+	readVirtualFileChunk?(
+		path: string,
+		offset: number,
+		length: number,
+	): Uint8Array;
 	removeVirtualFile?(path: string): boolean;
+	setWebWorkerPool?(
+		concurrency: number,
+		onDispatch: (request: WorkerBlockRequest) => void,
+	): void;
+	clearWebWorkerPool?(): void;
+	completeWebWorkerBlock?(id: number, result: Uint8Array): void;
+	failWebWorkerBlock?(id: number, error: string): void;
 	validateJob(req: IsolationRequest): string | null;
 	plannedOutputs(output: string, tracks: OutputTracks): string[];
 	defaultOutputPath(stage: string, tracks: OutputTracks): string;

@@ -19,6 +19,7 @@ interface AudioBufferLike {
 	readonly numberOfChannels: number;
 	readonly sampleRate: number;
 	readonly length: number;
+	getChannelData?(channel: number): Float32Array;
 }
 
 interface AudioBufferSourceNodeLike extends AudioNodeLike {
@@ -46,6 +47,11 @@ interface AudioContextLike {
 	resume?: () => Promise<void> | void;
 	close?: () => Promise<void> | void;
 	decodeAudioData(audioData: ArrayBuffer): Promise<AudioBufferLike>;
+	createBuffer?(
+		numberOfChannels: number,
+		length: number,
+		sampleRate: number,
+	): AudioBufferLike;
 	createBufferSource(): AudioBufferSourceNodeLike;
 	createGain(): GainNodeLike;
 	createChannelSplitter?(numberOfOutputs?: number): AudioNodeLike;
@@ -62,6 +68,172 @@ interface WebAudioGlobal {
 const SLOT_ORDER: readonly TrackSlot[] = ["stage", "vocal", "backing"];
 const CROSSFADE_SECONDS = 0.012;
 const METER_FFT_SIZE = 256;
+const WAV_HEADER_PROBE_BYTES = 4096;
+const VFS_AUDIO_CHUNK_BYTES = 4 * 1024 * 1024;
+
+interface PcmWavHeader {
+	channels: number;
+	sampleRate: number;
+	bitsPerSample: 16 | 24;
+	dataOffset: number;
+	totalFrames: number;
+}
+
+function parsePcmWavHeader(
+	header: Uint8Array,
+	fileSize: number,
+): PcmWavHeader | null {
+	if (header.byteLength < 44) return null;
+	// "RIFF" ... "WAVE"
+	if (
+		header[0] !== 0x52 ||
+		header[1] !== 0x49 ||
+		header[2] !== 0x46 ||
+		header[3] !== 0x46 ||
+		header[8] !== 0x57 ||
+		header[9] !== 0x41 ||
+		header[10] !== 0x56 ||
+		header[11] !== 0x45
+	) {
+		return null;
+	}
+	const view = new DataView(
+		header.buffer,
+		header.byteOffset,
+		header.byteLength,
+	);
+	let offset = 12;
+	let audioFormat = 0;
+	let channels = 0;
+	let sampleRate = 0;
+	let bitsPerSample = 0;
+	while (offset + 8 <= header.byteLength) {
+		const id0 = header[offset];
+		const id1 = header[offset + 1];
+		const id2 = header[offset + 2];
+		const id3 = header[offset + 3];
+		const chunkSize = view.getUint32(offset + 4, true);
+		const bodyStart = offset + 8;
+		// "fmt "
+		if (id0 === 0x66 && id1 === 0x6d && id2 === 0x74 && id3 === 0x20) {
+			if (bodyStart + 16 > header.byteLength) return null;
+			audioFormat = view.getUint16(bodyStart, true);
+			channels = view.getUint16(bodyStart + 2, true);
+			sampleRate = view.getUint32(bodyStart + 4, true);
+			bitsPerSample = view.getUint16(bodyStart + 14, true);
+		} else if (id0 === 0x64 && id1 === 0x61 && id2 === 0x74 && id3 === 0x61) {
+			// "data"
+			if (
+				audioFormat !== 1 ||
+				(bitsPerSample !== 16 && bitsPerSample !== 24) ||
+				channels < 1 ||
+				channels > 2 ||
+				sampleRate <= 0
+			) {
+				return null;
+			}
+			const frameBytes = channels * (bitsPerSample / 8);
+			const availBytes = Math.min(chunkSize, Math.max(0, fileSize - bodyStart));
+			const totalFrames = Math.floor(availBytes / frameBytes);
+			if (totalFrames <= 0) return null;
+			return {
+				channels,
+				sampleRate,
+				bitsPerSample,
+				dataOffset: bodyStart,
+				totalFrames,
+			};
+		}
+		offset = bodyStart + chunkSize + (chunkSize & 1);
+	}
+	return null;
+}
+
+function decodePcmWavChunked(
+	audioCtx: AudioContextLike,
+	path: string,
+	fileSize: number,
+	readChunk: (p: string, off: number, len: number) => Uint8Array,
+): AudioBufferLike | null {
+	if (typeof audioCtx.createBuffer !== "function") return null;
+	const probe = readChunk(path, 0, Math.min(WAV_HEADER_PROBE_BYTES, fileSize));
+	const hdr = parsePcmWavHeader(probe, fileSize);
+	if (!hdr) return null;
+
+	const buffer = audioCtx.createBuffer(
+		hdr.channels,
+		hdr.totalFrames,
+		hdr.sampleRate,
+	);
+	if (typeof buffer.getChannelData !== "function") return null;
+	const ch0 = buffer.getChannelData(0);
+	const ch1 = hdr.channels > 1 ? buffer.getChannelData(1) : null;
+
+	const frameBytes = hdr.channels * (hdr.bitsPerSample / 8);
+	const chunkFramesMax = Math.max(
+		1,
+		Math.floor(VFS_AUDIO_CHUNK_BYTES / frameBytes),
+	);
+	const chunkByteStep = chunkFramesMax * frameBytes;
+	const totalDataBytes = hdr.totalFrames * frameBytes;
+	let framePos = 0;
+
+	for (let rel = 0; rel < totalDataBytes; rel += chunkByteStep) {
+		const byteLen = Math.min(chunkByteStep, totalDataBytes - rel);
+		const chunk = readChunk(path, hdr.dataOffset + rel, byteLen);
+		const framesInChunk = Math.min(
+			Math.floor(chunk.byteLength / frameBytes),
+			hdr.totalFrames - framePos,
+		);
+		if (framesInChunk <= 0) break;
+
+		if (hdr.bitsPerSample === 16) {
+			const inv16 = 1 / 32_768;
+			let p = 0;
+			if (ch1) {
+				for (let i = 0; i < framesInChunk; i++) {
+					const s0 = ((chunk[p] | (chunk[p + 1] << 8)) << 16) >> 16;
+					const s1 = ((chunk[p + 2] | (chunk[p + 3] << 8)) << 16) >> 16;
+					ch0[framePos + i] = s0 * inv16;
+					ch1[framePos + i] = s1 * inv16;
+					p += 4;
+				}
+			} else {
+				for (let i = 0; i < framesInChunk; i++) {
+					const s0 = ((chunk[p] | (chunk[p + 1] << 8)) << 16) >> 16;
+					ch0[framePos + i] = s0 * inv16;
+					p += 2;
+				}
+			}
+		} else {
+			const inv24 = 1 / 8_388_608;
+			let p = 0;
+			if (ch1) {
+				for (let i = 0; i < framesInChunk; i++) {
+					const s0 =
+						((chunk[p] | (chunk[p + 1] << 8) | (chunk[p + 2] << 16)) << 8) >> 8;
+					const s1 =
+						((chunk[p + 3] | (chunk[p + 4] << 8) | (chunk[p + 5] << 16)) <<
+							8) >>
+						8;
+					ch0[framePos + i] = s0 * inv24;
+					ch1[framePos + i] = s1 * inv24;
+					p += 6;
+				}
+			} else {
+				for (let i = 0; i < framesInChunk; i++) {
+					const s0 =
+						((chunk[p] | (chunk[p + 1] << 8) | (chunk[p + 2] << 16)) << 8) >> 8;
+					ch0[framePos + i] = s0 * inv24;
+					p += 3;
+				}
+			}
+		}
+		framePos += framesInChunk;
+	}
+
+	return buffer;
+}
 
 interface ActivePlaybackNodes {
 	masterGain: GainNodeLike;
@@ -345,6 +517,42 @@ export function createWebAudioPlayer(): AudioPlayerLike & {
 		if (cached) {
 			return { buffer: cached, byteLength: 0 };
 		}
+
+		// Fast path: check cached stage size without copying any bytes out of wasm32 VFS.
+		const sizeFn = purivoxNative.virtualFileSize;
+		const chunkFn = purivoxNative.readVirtualFileChunk;
+		const knownSize = sizeFn ? sizeFn(trimmed) : null;
+		if (
+			reuseStage &&
+			knownSize !== null &&
+			cachedStageMeta &&
+			cachedStageMeta.path === trimmed &&
+			cachedStageMeta.byteLength === knownSize &&
+			buffers.stage
+		) {
+			return { buffer: buffers.stage, byteLength: knownSize };
+		}
+
+		const audioCtx = ensureContext();
+		if (!audioCtx) return null;
+
+		// Streaming zero-full-copy decode for standard 16/24-bit PCM WAV outputs.
+		if (knownSize !== null && knownSize > 0 && chunkFn) {
+			try {
+				const direct = decodePcmWavChunked(
+					audioCtx,
+					trimmed,
+					knownSize,
+					chunkFn,
+				);
+				if (direct) {
+					return { buffer: direct, byteLength: knownSize };
+				}
+			} catch {
+				// Fall through to browser decodeAudioData for non-PCM or unusual WAV containers.
+			}
+		}
+
 		const readFn = purivoxNative.readVirtualFile;
 		if (!readFn) return null;
 		let bytes: Uint8Array;
@@ -363,11 +571,14 @@ export function createWebAudioPlayer(): AudioPlayerLike & {
 		) {
 			return { buffer: buffers.stage, byteLength: bytes.byteLength };
 		}
-		const audioCtx = ensureContext();
-		if (!audioCtx) return null;
-		// Copy buffer because decodeAudioData detaches the passed ArrayBuffer.
-		const copy = bytes.slice().buffer;
-		const buffer = await audioCtx.decodeAudioData(copy);
+		// Avoid an extra full-file copy when `bytes` already owns its entire ArrayBuffer.
+		const audioData =
+			bytes.buffer instanceof ArrayBuffer &&
+			bytes.byteOffset === 0 &&
+			bytes.byteLength === bytes.buffer.byteLength
+				? bytes.buffer
+				: bytes.slice().buffer;
+		const buffer = await audioCtx.decodeAudioData(audioData);
 		return { buffer, byteLength: bytes.byteLength };
 	}
 
@@ -395,11 +606,13 @@ export function createWebAudioPlayer(): AudioPlayerLike & {
 			stopActiveNodes();
 			playing = false;
 
-			const [stageRes, vocalRes, backingRes] = await Promise.all([
-				decodeVirtualTrack(stage, true),
-				decodeVirtualTrack(vocal, false),
-				decodeVirtualTrack(backing, false),
-			]);
+			// Decode sequentially so browser JS + wasm32 peak transient memory stays 3x lower
+			// than decoding stage, vocal, and backing concurrently.
+			const stageRes = await decodeVirtualTrack(stage, true);
+			if (seq !== loadSeq) return buildSnapshot();
+			const vocalRes = await decodeVirtualTrack(vocal, false);
+			if (seq !== loadSeq) return buildSnapshot();
+			const backingRes = await decodeVirtualTrack(backing, false);
 			if (seq !== loadSeq) {
 				return buildSnapshot();
 			}

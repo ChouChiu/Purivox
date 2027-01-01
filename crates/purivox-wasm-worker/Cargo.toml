@@ -1,0 +1,21 @@
+[package]
+name = "purivox-wasm-worker"
+version = "2.0.0"
+edition = "2024"
+publish = false
+description = "Standalone minimal WebAssembly DSP block worker for Purivox multi-threaded Web cancellation"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+purivox-dsp = { path = "../purivox-dsp" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"

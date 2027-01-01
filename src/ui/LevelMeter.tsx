@@ -22,13 +22,6 @@ function amplitudeToNormalized(amp: number): number {
 	return Math.max(0, Math.min(1, (db - DB_FLOOR) / -DB_FLOOR));
 }
 
-function segmentColor(index: number): string {
-	// Top ~2 segments (> -3 dBFS) clip zone, next ~3 (-12..-3 dBFS) warn zone, rest ok.
-	if (index >= SEGMENTS - 2) return token("meter-clip");
-	if (index >= SEGMENTS - 5) return token("meter-warn");
-	return token("meter-ok");
-}
-
 /**
  * Compact dual-channel (L/R) segmented LED stereo level meter drawn on `<Canvas>`.
  * Uses semantic theme tokens (`meter-ok`, `meter-warn`, `meter-clip`) and rests cleanly when paused.
@@ -63,17 +56,43 @@ export function LevelMeter(props: LevelMeterProps) {
 
 					const mutedColor = token("muted");
 					const reduced = reduceMotion();
+					const activeCounts = [
+						Math.round(levels[0] * SEGMENTS),
+						Math.round(levels[1] * SEGMENTS),
+					];
 
+					// Batch unlit segments into one path and lit segments by color zone (<=4 fills total).
+					ctx.fillStyle = mutedColor;
+					ctx.globalAlpha = 0.65;
+					ctx.beginPath();
 					for (let ch = 0; ch < 2; ch++) {
 						const y = ch * (barH + gapY);
-						const activeCount = Math.round(levels[ch] * SEGMENTS);
-						for (let s = 0; s < SEGMENTS; s++) {
-							const x = s * (segW + gapX);
-							const lit = s < activeCount;
-							ctx.fillStyle = lit ? segmentColor(s) : mutedColor;
-							ctx.globalAlpha = lit ? (reduced ? 0.9 : 1) : 0.65;
+						for (let s = activeCounts[ch]; s < SEGMENTS; s++) {
+							ctx.roundRect(s * (segW + gapX), y, segW, barH, radius);
+						}
+					}
+					ctx.fill();
+
+					const maxActive = Math.max(activeCounts[0], activeCounts[1]);
+					if (maxActive > 0) {
+						const zones: Array<[number, number, string]> = [
+							[0, SEGMENTS - 5, token("meter-ok")],
+							[SEGMENTS - 5, SEGMENTS - 2, token("meter-warn")],
+							[SEGMENTS - 2, SEGMENTS, token("meter-clip")],
+						];
+						ctx.globalAlpha = reduced ? 0.9 : 1;
+						for (const [zStart, zEnd, color] of zones) {
+							if (maxActive <= zStart) break;
+							ctx.fillStyle = color;
 							ctx.beginPath();
-							ctx.roundRect(x, y, segW, barH, radius);
+							for (let ch = 0; ch < 2; ch++) {
+								const end = Math.min(zEnd, activeCounts[ch]);
+								if (end <= zStart) continue;
+								const y = ch * (barH + gapY);
+								for (let s = zStart; s < end; s++) {
+									ctx.roundRect(s * (segW + gapX), y, segW, barH, radius);
+								}
+							}
 							ctx.fill();
 						}
 					}

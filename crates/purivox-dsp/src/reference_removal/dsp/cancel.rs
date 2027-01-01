@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::FRAC_PI_2;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
@@ -44,8 +46,15 @@ const SCALE_COMPARE_SECONDS: f64 = 0.5;
 const SCALE_COMPARE_FREQ_SIGMA: f64 = 1.25;
 const SCALE_GAIN_LOW: f32 = 0.01;
 const SCALE_GAIN_HIGH: f32 = 0.06;
+#[cfg(not(target_arch = "wasm32"))]
 const SPECTRAL_CELL_BUDGET: usize = 1_500_000;
+#[cfg(target_arch = "wasm32")]
+const SPECTRAL_CELL_BUDGET: usize = 500_000;
+
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_PROCESSING_BLOCK_SECONDS: usize = 24;
+#[cfg(target_arch = "wasm32")]
+const MAX_PROCESSING_BLOCK_SECONDS: usize = 12;
 const LONG_WINDOW_MARGIN: f64 = 0.003;
 const WINDOW_PROBES: usize = 3;
 const WINDOW_PROBE_SECONDS: f64 = 8.0;
@@ -362,7 +371,10 @@ fn capture_fft_size(
 
 fn context_frames(sample_rate: u32, sigma: f32) -> usize {
     let ctx_sec = effective_context_seconds(sigma);
+    #[cfg(not(target_arch = "wasm32"))]
     let a = ((1.5 * ctx_sec + 4.0) * sample_rate as f64).round() as usize;
+    #[cfg(target_arch = "wasm32")]
+    let a = ((ctx_sec + 2.0) * sample_rate as f64).round() as usize;
     let b = 12 * sample_rate as usize;
     a.max(b)
 }
@@ -1890,76 +1902,154 @@ async fn process_audio_multi_inner_async<Y: AsyncYield>(
     let total_blocks = starts.len().max(1);
     yielder.yield_now().await;
 
-    // Process blocks sequentially with reusable scratch & workspace buffers so inner Rayon
-    // bin/frame parallelism saturates all cores without cross-block page-fault churn.
-    let mut scratch = BlockScratch::new();
-    let mut ws = CancelWorkspace::default();
-    let mut released_until = 0usize;
-    for (block_idx, &start) in starts.iter().enumerate() {
-        token.check()?;
-        let end = (start + block).min(length);
-        let blen = end - start;
-        let mix_sub: Vec<&[f32]> = mix.iter().map(|c| &c[start..end]).collect();
-        let mut ref_padded_list: Vec<Option<Vec<Vec<f32>>>> = Vec::with_capacity(references.len());
-        for &reference in references {
-            let ref_len = reference[0].len();
-            let ref_end = end.min(ref_len);
-            if ref_end < end {
-                let mut padded = vec![vec![0.0f32; blen]; reference.len()];
-                if start < ref_end {
-                    let avail = ref_end - start;
-                    for c in 0..reference.len() {
-                        padded[c][..avail].copy_from_slice(&reference[c][start..ref_end]);
-                    }
+    let offloaded_concurrency = yielder.block_concurrency();
+    if offloaded_concurrency > 1 && starts.len() > 1 {
+        let mut in_flight: HashMap<u32, (usize, usize, usize)> =
+            HashMap::with_capacity(offloaded_concurrency);
+        type ReadyBlock = (usize, usize, Vec<Vec<f32>>, Option<Vec<Vec<f32>>>);
+        let mut ready: BTreeMap<usize, ReadyBlock> = BTreeMap::new();
+        let mut next_submit = 0usize;
+        let mut next_blend = 0usize;
+        let mut completed = 0usize;
+        let mut released_until = 0usize;
+
+        while next_blend < starts.len() {
+            token.check()?;
+            while in_flight.len() < offloaded_concurrency && next_submit < starts.len() {
+                let start = starts[next_submit];
+                let end = (start + block).min(length);
+                let payload = encode_cancel_block_request(
+                    mix,
+                    references,
+                    start,
+                    end,
+                    sample_rate,
+                    strength,
+                    sigma,
+                    &src_levels,
+                    n_fft,
+                    want_backing,
+                );
+                let Some(job_id) = yielder.submit_block(payload) else {
+                    return Err(PurivoxError::Internal(
+                        "web worker pool failed to accept block".into(),
+                    ));
+                };
+                in_flight.insert(job_id, (next_submit, start, end));
+                next_submit += 1;
+            }
+
+            let Some((job_id, res)) = yielder.next_completed_block().await else {
+                token.check()?;
+                return Err(PurivoxError::Internal(
+                    "web worker pool closed unexpectedly".into(),
+                ));
+            };
+            token.check()?;
+            let Some((block_idx, start, end)) = in_flight.remove(&job_id) else {
+                continue;
+            };
+            let bytes = res.map_err(PurivoxError::Internal)?;
+            let (wave_v, wave_b) = decode_cancel_block_response(&bytes, n_ch, end - start)?;
+            ready.insert(block_idx, (start, end, wave_v, wave_b));
+            completed += 1;
+
+            while let Some((b_start, b_end, wv, wb)) = ready.remove(&next_blend) {
+                output.blend_block(&wv, b_start, b_end, overlap);
+                if let (Some(wb_ch), Some(bkg)) = (wb.as_ref(), backing.as_mut()) {
+                    bkg.blend_block(wb_ch, b_start, b_end, overlap);
                 }
-                ref_padded_list.push(Some(padded));
-            } else {
-                ref_padded_list.push(None);
+                if b_start > released_until {
+                    if let Some(hook) = on_block_done {
+                        hook(released_until, b_start);
+                    }
+                    output.release_range(released_until, b_start);
+                    if let Some(ref bkg) = backing {
+                        bkg.release_range(released_until, b_start);
+                    }
+                    released_until = b_start;
+                }
+                next_blend += 1;
             }
-        }
-        let ref_subs_owned: Vec<Vec<&[f32]>> = references
-            .iter()
-            .zip(ref_padded_list.iter())
-            .map(|(&reference, pad)| match pad {
-                Some(p) => p.iter().map(|c| c.as_slice()).collect(),
-                None => reference.iter().map(|c| &c[start..end]).collect(),
-            })
-            .collect();
-        let ref_subs: Vec<&[&[f32]]> = ref_subs_owned.iter().map(|v| v.as_slice()).collect();
-        let has_backing = reference_cancel_block_multi(
-            &mix_sub,
-            &ref_subs,
-            sample_rate,
-            strength,
-            sigma,
-            token,
-            want_backing,
-            &src_levels,
-            n_fft,
-            &mut scratch,
-            &mut ws,
-        )?;
-        output.blend_block(&ws.wave_v, start, end, overlap);
-        if has_backing && let Some(ref mut bkg) = backing {
-            bkg.blend_block(&ws.wave_b, start, end, overlap);
-        }
-        if start > released_until {
-            if let Some(hook) = on_block_done {
-                hook(released_until, start);
+
+            if let Some(cb) = on_block_progress {
+                cb(completed, total_blocks);
             }
-            output.release_range(released_until, start);
-            if let Some(ref bkg) = backing {
-                bkg.release_range(released_until, start);
+            yielder.yield_now().await;
+        }
+    } else {
+        // Process blocks sequentially with reusable scratch & workspace buffers so inner Rayon
+        // bin/frame parallelism saturates all cores without cross-block page-fault churn.
+        let mut scratch = BlockScratch::new();
+        let mut ws = CancelWorkspace::default();
+        let mut released_until = 0usize;
+        for (block_idx, &start) in starts.iter().enumerate() {
+            token.check()?;
+            let end = (start + block).min(length);
+            let blen = end - start;
+            let mix_sub: Vec<&[f32]> = mix.iter().map(|c| &c[start..end]).collect();
+            let mut ref_padded_list: Vec<Option<Vec<Vec<f32>>>> =
+                Vec::with_capacity(references.len());
+            for &reference in references {
+                let ref_len = reference[0].len();
+                let ref_end = end.min(ref_len);
+                if ref_end < end {
+                    let mut padded = vec![vec![0.0f32; blen]; reference.len()];
+                    if start < ref_end {
+                        let avail = ref_end - start;
+                        for c in 0..reference.len() {
+                            padded[c][..avail].copy_from_slice(&reference[c][start..ref_end]);
+                        }
+                    }
+                    ref_padded_list.push(Some(padded));
+                } else {
+                    ref_padded_list.push(None);
+                }
             }
-            released_until = start;
+            let ref_subs_owned: Vec<Vec<&[f32]>> = references
+                .iter()
+                .zip(ref_padded_list.iter())
+                .map(|(&reference, pad)| match pad {
+                    Some(p) => p.iter().map(|c| c.as_slice()).collect(),
+                    None => reference.iter().map(|c| &c[start..end]).collect(),
+                })
+                .collect();
+            let ref_subs: Vec<&[&[f32]]> = ref_subs_owned.iter().map(|v| v.as_slice()).collect();
+            let has_backing = reference_cancel_block_multi(
+                &mix_sub,
+                &ref_subs,
+                sample_rate,
+                strength,
+                sigma,
+                token,
+                want_backing,
+                &src_levels,
+                n_fft,
+                &mut scratch,
+                &mut ws,
+            )?;
+            output.blend_block(&ws.wave_v, start, end, overlap);
+            if has_backing && let Some(ref mut bkg) = backing {
+                bkg.blend_block(&ws.wave_b, start, end, overlap);
+            }
+            if start > released_until {
+                if let Some(hook) = on_block_done {
+                    hook(released_until, start);
+                }
+                output.release_range(released_until, start);
+                if let Some(ref bkg) = backing {
+                    bkg.release_range(released_until, start);
+                }
+                released_until = start;
+            }
+            if let Some(cb) = on_block_progress {
+                cb(block_idx + 1, total_blocks);
+            }
+            yielder.yield_now().await;
         }
-        if let Some(cb) = on_block_progress {
-            cb(block_idx + 1, total_blocks);
-        }
-        yielder.yield_now().await;
+        drop(ws);
+        drop(scratch);
     }
-    drop(ws);
-    drop(scratch);
 
     // Secondary shifted-layer cleanup via local_repeats (single-reference path).
     if references.len() == 1 {
@@ -2172,6 +2262,272 @@ pub fn enforce_true_peak_ceiling(channels: &mut [&mut [f32]], ceiling_dbtp: f32)
     } else {
         1.0
     }
+}
+
+const CANCEL_BLOCK_REQ_MAGIC: u32 = 0x5056_4231; // "PVB1"
+const CANCEL_BLOCK_RES_MAGIC: u32 = 0x5056_5231; // "PVR1"
+
+#[allow(clippy::too_many_arguments)]
+fn encode_cancel_block_request(
+    mix: &[&[f32]],
+    references: &[&[&[f32]]],
+    start: usize,
+    end: usize,
+    sample_rate: u32,
+    strength: f32,
+    sigma: f32,
+    src_levels: &[f32],
+    n_fft: usize,
+    want_backing: bool,
+) -> Vec<u8> {
+    let n_ch = mix.len();
+    let blen = end - start;
+    let n_refs = references.len();
+    let ref_total_ch: usize = references.iter().map(|r| r.len()).sum();
+    let header_bytes = 36 + n_refs * 8;
+    let sample_bytes = (n_ch + ref_total_ch) * blen * 4;
+    let mut out = Vec::with_capacity(header_bytes + sample_bytes);
+
+    out.extend_from_slice(&CANCEL_BLOCK_REQ_MAGIC.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&strength.to_le_bytes());
+    out.extend_from_slice(&sigma.to_le_bytes());
+    out.extend_from_slice(&(n_fft as u32).to_le_bytes());
+    out.extend_from_slice(&(u32::from(want_backing)).to_le_bytes());
+    out.extend_from_slice(&(n_ch as u32).to_le_bytes());
+    out.extend_from_slice(&(blen as u32).to_le_bytes());
+    out.extend_from_slice(&(n_refs as u32).to_le_bytes());
+
+    for &lvl in src_levels.iter().take(n_refs) {
+        out.extend_from_slice(&lvl.to_le_bytes());
+    }
+    for &reference in references {
+        out.extend_from_slice(&(reference.len() as u32).to_le_bytes());
+    }
+
+    let push_f32_slice = |dst: &mut Vec<u8>, src: &[f32]| {
+        #[cfg(target_endian = "little")]
+        {
+            // Safety: `f32` has no padding bytes and target is little-endian.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4) };
+            dst.extend_from_slice(bytes);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            for &v in src {
+                dst.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    };
+
+    for ch in mix {
+        push_f32_slice(&mut out, &ch[start..end]);
+    }
+    for &reference in references {
+        let ref_len = reference[0].len();
+        let ref_end = end.min(ref_len);
+        let avail = ref_end.saturating_sub(start).min(blen);
+        for ch in reference {
+            if avail > 0 {
+                push_f32_slice(&mut out, &ch[start..start + avail]);
+            }
+            if avail < blen {
+                out.resize(out.len() + (blen - avail) * 4, 0);
+            }
+        }
+    }
+
+    out
+}
+
+fn read_u32_le(bytes: &[u8], off: &mut usize) -> Result<u32> {
+    if *off + 4 > bytes.len() {
+        return Err(PurivoxError::InvalidArgument(
+            "truncated worker wire payload".into(),
+        ));
+    }
+    let val = u32::from_le_bytes([
+        bytes[*off],
+        bytes[*off + 1],
+        bytes[*off + 2],
+        bytes[*off + 3],
+    ]);
+    *off += 4;
+    Ok(val)
+}
+
+fn read_f32_le(bytes: &[u8], off: &mut usize) -> Result<f32> {
+    Ok(f32::from_bits(read_u32_le(bytes, off)?))
+}
+
+fn read_f32_vec_le(bytes: &[u8], off: &mut usize, count: usize) -> Result<Vec<f32>> {
+    let byte_len = count
+        .checked_mul(4)
+        .ok_or_else(|| PurivoxError::InvalidArgument("worker payload length overflow".into()))?;
+    if *off + byte_len > bytes.len() {
+        return Err(PurivoxError::InvalidArgument(
+            "truncated worker sample buffer".into(),
+        ));
+    }
+    let slice = &bytes[*off..*off + byte_len];
+    *off += byte_len;
+    let mut out = vec![0.0f32; count];
+    #[cfg(target_endian = "little")]
+    {
+        // Safety: `out` is valid writable memory of `count * 4` bytes and target is little-endian.
+        unsafe {
+            std::ptr::copy_nonoverlapping(slice.as_ptr(), out.as_mut_ptr() as *mut u8, byte_len);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst, chunk) in out.iter_mut().zip(slice.chunks_exact(4)) {
+            *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_cancel_block_response(
+    bytes: &[u8],
+    expected_ch: usize,
+    expected_blen: usize,
+) -> Result<(Vec<Vec<f32>>, Option<Vec<Vec<f32>>>)> {
+    let mut off = 0usize;
+    let magic = read_u32_le(bytes, &mut off)?;
+    if magic != CANCEL_BLOCK_RES_MAGIC {
+        return Err(PurivoxError::Internal(
+            "invalid worker block response magic".into(),
+        ));
+    }
+    let has_backing = read_u32_le(bytes, &mut off)? != 0;
+    let n_ch = read_u32_le(bytes, &mut off)? as usize;
+    let blen = read_u32_le(bytes, &mut off)? as usize;
+    if n_ch != expected_ch || blen != expected_blen {
+        return Err(PurivoxError::Internal(
+            "worker block response dimensions mismatch".into(),
+        ));
+    }
+    let mut wave_v = Vec::with_capacity(n_ch);
+    for _ in 0..n_ch {
+        wave_v.push(read_f32_vec_le(bytes, &mut off, blen)?);
+    }
+    let wave_b = if has_backing {
+        let mut wb = Vec::with_capacity(n_ch);
+        for _ in 0..n_ch {
+            wb.push(read_f32_vec_le(bytes, &mut off, blen)?);
+        }
+        Some(wb)
+    } else {
+        None
+    };
+    Ok((wave_v, wave_b))
+}
+
+thread_local! {
+    static WORKER_BLOCK_STATE: RefCell<(BlockScratch, CancelWorkspace)> =
+        RefCell::new((BlockScratch::new(), CancelWorkspace::default()));
+}
+
+/// Executes a single serialized cancel-block request inside a Web Worker (or test harness),
+/// reusing thread-local `BlockScratch` and `CancelWorkspace` allocations across blocks.
+pub fn cancel_block_wire(req: &[u8]) -> Result<Vec<u8>> {
+    let mut off = 0usize;
+    let magic = read_u32_le(req, &mut off)?;
+    if magic != CANCEL_BLOCK_REQ_MAGIC {
+        return Err(PurivoxError::InvalidArgument(
+            "invalid worker block request magic".into(),
+        ));
+    }
+    let sample_rate = read_u32_le(req, &mut off)?;
+    let strength = read_f32_le(req, &mut off)?;
+    let sigma = read_f32_le(req, &mut off)?;
+    let n_fft = read_u32_le(req, &mut off)? as usize;
+    let want_backing = read_u32_le(req, &mut off)? != 0;
+    let n_ch = read_u32_le(req, &mut off)? as usize;
+    let blen = read_u32_le(req, &mut off)? as usize;
+    let n_refs = read_u32_le(req, &mut off)? as usize;
+
+    let mut src_levels = Vec::with_capacity(n_refs);
+    for _ in 0..n_refs {
+        src_levels.push(read_f32_le(req, &mut off)?);
+    }
+    let mut ref_ch_counts = Vec::with_capacity(n_refs);
+    for _ in 0..n_refs {
+        ref_ch_counts.push(read_u32_le(req, &mut off)? as usize);
+    }
+
+    let mut mix_owned = Vec::with_capacity(n_ch);
+    for _ in 0..n_ch {
+        mix_owned.push(read_f32_vec_le(req, &mut off, blen)?);
+    }
+    let mut refs_owned: Vec<Vec<Vec<f32>>> = Vec::with_capacity(n_refs);
+    for &rc in &ref_ch_counts {
+        let mut r = Vec::with_capacity(rc);
+        for _ in 0..rc {
+            r.push(read_f32_vec_le(req, &mut off, blen)?);
+        }
+        refs_owned.push(r);
+    }
+
+    let mix_slices: Vec<&[f32]> = mix_owned.iter().map(|v| v.as_slice()).collect();
+    let ref_slices_owned: Vec<Vec<&[f32]>> = refs_owned
+        .iter()
+        .map(|r| r.iter().map(|c| c.as_slice()).collect())
+        .collect();
+    let ref_slices: Vec<&[&[f32]]> = ref_slices_owned.iter().map(|v| v.as_slice()).collect();
+    let token = CancellationToken::new();
+
+    WORKER_BLOCK_STATE.with(|cell| {
+        let mut state = cell.borrow_mut();
+        let (scratch, ws) = &mut *state;
+        let has_backing = reference_cancel_block_multi(
+            &mix_slices,
+            &ref_slices,
+            sample_rate,
+            strength,
+            sigma,
+            &token,
+            want_backing,
+            &src_levels,
+            n_fft,
+            scratch,
+            ws,
+        )?;
+        let emit_backing = has_backing && want_backing;
+        let tracks = if emit_backing { 2 } else { 1 };
+        let mut out = Vec::with_capacity(16 + tracks * n_ch * blen * 4);
+        out.extend_from_slice(&CANCEL_BLOCK_RES_MAGIC.to_le_bytes());
+        out.extend_from_slice(&(u32::from(emit_backing)).to_le_bytes());
+        out.extend_from_slice(&(n_ch as u32).to_le_bytes());
+        out.extend_from_slice(&(blen as u32).to_le_bytes());
+
+        let push_f32_slice = |dst: &mut Vec<u8>, src: &[f32]| {
+            #[cfg(target_endian = "little")]
+            {
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, src.len() * 4) };
+                dst.extend_from_slice(bytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for &v in src {
+                    dst.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        };
+
+        for ch in &ws.wave_v[..n_ch] {
+            push_f32_slice(&mut out, &ch[..blen]);
+        }
+        if emit_backing {
+            for ch in &ws.wave_b[..n_ch] {
+                push_f32_slice(&mut out, &ch[..blen]);
+            }
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(test)]
@@ -2423,5 +2779,118 @@ mod tests {
             e_auto < e_slow * 0.85,
             "auto should beat slow sigma=8 on step change: auto={e_auto:.5} vs slow={e_slow:.5}"
         );
+    }
+
+    #[test]
+    fn offloaded_out_of_order_blocks_match_sequential_bit_for_bit() {
+        use super::{cancel_block_wire, process_audio_multi_async};
+        use crate::shared::progress::{AsyncYield, block_on_ready};
+        let sr = 16_000u32;
+        // 30s at 16 kHz -> spans multiple 12..24s blocks so the offloaded path runs >=2 blocks.
+        let len = sr as usize * 30;
+        let mut r0 = vec![0.0f32; len];
+        let mut r1 = vec![0.0f32; len];
+        let mut mix_l = vec![0.0f32; len];
+        let mut mix_r = vec![0.0f32; len];
+        for i in 0..len {
+            let t = i as f32 / sr as f32;
+            let acc = 0.25 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                + 0.15 * (2.0 * std::f32::consts::PI * 330.0 * t).sin();
+            let voc = 0.20 * (2.0 * std::f32::consts::PI * 523.25 * t).sin();
+            r0[i] = acc;
+            r1[i] = 0.9 * acc;
+            mix_l[i] = 0.85 * acc + voc;
+            mix_r[i] = 0.80 * acc + 0.95 * voc;
+        }
+
+        let token = CancellationToken::new();
+        let mut seq_v0 = vec![0.0f32; len];
+        let mut seq_v1 = vec![0.0f32; len];
+        let mut seq_b0 = vec![0.0f32; len];
+        let mut seq_b1 = vec![0.0f32; len];
+        {
+            let mut v = [seq_v0.as_mut_slice(), seq_v1.as_mut_slice()];
+            let mut b = [seq_b0.as_mut_slice(), seq_b1.as_mut_slice()];
+            process_audio(
+                &[&mix_l, &mix_r],
+                &[&r0, &r1],
+                sr,
+                0.85,
+                3.0,
+                &token,
+                &mut v,
+                Some(&mut b),
+            )
+            .expect("sequential");
+        }
+
+        struct OutOfOrderWorkerYield {
+            next_id: u32,
+            pending: Vec<(u32, Vec<u8>)>,
+            dispatched: usize,
+        }
+        impl AsyncYield for OutOfOrderWorkerYield {
+            fn yield_now(&mut self) -> impl std::future::Future<Output = ()> + '_ {
+                std::future::ready(())
+            }
+            fn block_concurrency(&self) -> usize {
+                4
+            }
+            fn submit_block(&mut self, payload: Vec<u8>) -> Option<u32> {
+                let id = self.next_id;
+                self.next_id += 1;
+                self.dispatched += 1;
+                self.pending.push((id, payload));
+                Some(id)
+            }
+            fn next_completed_block(
+                &mut self,
+            ) -> impl std::future::Future<
+                Output = Option<(u32, std::result::Result<Vec<u8>, String>)>,
+            > + '_ {
+                // Pop from the back to deliberately complete blocks out of order.
+                let item = self.pending.pop().map(|(id, req)| {
+                    let res = cancel_block_wire(&req).map_err(|e| e.to_string());
+                    (id, res)
+                });
+                std::future::ready(item)
+            }
+        }
+
+        let mut par_v0 = vec![0.0f32; len];
+        let mut par_v1 = vec![0.0f32; len];
+        let mut par_b0 = vec![0.0f32; len];
+        let mut par_b1 = vec![0.0f32; len];
+        let mut yielder = OutOfOrderWorkerYield {
+            next_id: 1,
+            pending: Vec::new(),
+            dispatched: 0,
+        };
+        {
+            let mut v = [par_v0.as_mut_slice(), par_v1.as_mut_slice()];
+            let mut b = [par_b0.as_mut_slice(), par_b1.as_mut_slice()];
+            block_on_ready(process_audio_multi_async(
+                &[&mix_l, &mix_r],
+                &[&[&r0, &r1]],
+                sr,
+                0.85,
+                3.0,
+                &token,
+                &mut v,
+                Some(&mut b),
+                None,
+                &mut yielder,
+            ))
+            .expect("offloaded");
+        }
+        assert!(
+            yielder.dispatched >= 2,
+            "expected multi-block worker dispatch, got {}",
+            yielder.dispatched
+        );
+        assert_eq!(seq_v0, par_v0);
+        assert_eq!(seq_v1, par_v1);
+        assert_eq!(seq_b0, par_b0);
+        assert_eq!(seq_b1, par_b1);
     }
 }

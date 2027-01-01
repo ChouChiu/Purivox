@@ -110,14 +110,19 @@ impl AudioData {
             ));
         }
         let frames = chans[0].len();
-        let mut flat = Vec::with_capacity(channels * frames);
-        for c in chans {
-            if c.len() != frames {
-                return Err(PurivoxError::InvalidArgument(
-                    "all channels must have equal length".into(),
-                ));
+        if chans.iter().any(|c| c.len() != frames) {
+            return Err(PurivoxError::InvalidArgument(
+                "all channels must have equal length".into(),
+            ));
+        }
+        let mut iter = chans.into_iter();
+        let mut flat = iter.next().unwrap_or_default();
+        if channels > 1 {
+            flat.reserve_exact((channels - 1) * frames);
+            for c in iter {
+                flat.extend_from_slice(&c);
+                drop(c);
             }
-            flat.extend_from_slice(&c);
         }
         Self::from_planar(flat, channels, frames, sample_rate, bit_depth)
     }

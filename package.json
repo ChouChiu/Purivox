@@ -13,6 +13,7 @@
 		"arch": "bun run scripts/check-architecture.mjs",
 		"rust:test": "cargo test --workspace",
 		"rust:bench": "cargo test --workspace --release",
+		"build:web-worker": "cargo build --manifest-path crates/purivox-wasm-worker/Cargo.toml --target wasm32-unknown-unknown --release",
 		"verify": "bun run lint && bun run arch && nsh check && nsh build && nsh test"
 	},
 	"devDependencies": {

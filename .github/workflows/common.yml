@@ -240,8 +240,11 @@ jobs:
       - name: Package NSH Web site
         id: nsh-package
         run: |
+          cargo build --manifest-path crates/purivox-wasm-worker/Cargo.toml --target wasm32-unknown-unknown --release
           nsh package --target web -o dist/web
+          cp crates/purivox-wasm-worker/target/wasm32-unknown-unknown/release/purivox_wasm_worker.wasm dist/web/Purivox/purivox-dsp-worker.wasm
           test -f dist/web/Purivox/index.html
+          test -f dist/web/Purivox/purivox-dsp-worker.wasm
 
       - name: Upload Web site artifact
         id: web-artifact

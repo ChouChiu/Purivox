@@ -75,9 +75,32 @@ pub fn report_progress_kv(cb: ProgressFn<'_>, value: u8, key: &str, pairs: &[(&s
 }
 
 /// Cooperative yield point for single-threaded hosts (such as Web/`wasm32`) so
-/// long-running DSP pipelines return control to the UI event loop between steps.
+/// long-running DSP pipelines return control to the UI event loop between steps
+/// and optionally offload independent DSP blocks to an external Web Worker pool.
 pub trait AsyncYield {
     fn yield_now(&mut self) -> impl Future<Output = ()> + '_;
+
+    /// Maximum number of DSP blocks that can run concurrently in an external worker pool.
+    /// Returns `1` by default (in-process sequential execution).
+    #[inline]
+    fn block_concurrency(&self) -> usize {
+        1
+    }
+
+    /// Submits a serialized cancel-block request to an external worker pool, returning
+    /// its correlation id, or `None` if offloading is unavailable.
+    #[inline]
+    fn submit_block(&mut self, _payload: Vec<u8>) -> Option<u32> {
+        None
+    }
+
+    /// Awaits the next completed offloaded block `(id, result)`.
+    #[inline]
+    fn next_completed_block(
+        &mut self,
+    ) -> impl Future<Output = Option<(u32, std::result::Result<Vec<u8>, String>)>> + '_ {
+        std::future::ready(None)
+    }
 }
 
 /// Zero-cost no-op yielder used by synchronous callers (desktop worker threads and CLI).

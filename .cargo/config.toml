@@ -1,0 +1,69 @@
+# WebAssembly performance configuration for Purivox DSP & audio codecs.
+# Inherited by both the root workspace and `.nsh/rust/` when building `--target web`.
+
+[target.wasm32-unknown-unknown]
+rustflags = [
+    "-C", "target-feature=+simd128,+bulk-memory,+nontrapping-fptoint,+sign-ext",
+]
+
+# Keep NSH UI/layout/font crates size-optimized (`opt-level = "z"` from `.nsh/rust/Cargo.toml`)
+# while compiling compute-bound DSP, FFT, resampler, and audio decoder crates at `opt-level = 3`.
+[profile.web.package.purivox-dsp]
+opt-level = 3
+
+[profile.web.package.rustfft]
+opt-level = 3
+
+[profile.web.package.realfft]
+opt-level = 3
+
+[profile.web.package.rubato]
+opt-level = 3
+
+[profile.web.package.hound]
+opt-level = 3
+
+[profile.web.package.num-complex]
+opt-level = 3
+
+[profile.web.package.symphonia-core]
+opt-level = 3
+
+[profile.web.package.symphonia-codec-aac]
+opt-level = 3
+
+[profile.web.package.symphonia-codec-alac]
+opt-level = 3
+
+[profile.web.package.symphonia-codec-flac]
+opt-level = 3
+
+[profile.web.package.symphonia-codec-pcm]
+opt-level = 3
+
+[profile.web.package.symphonia-codec-vorbis]
+opt-level = 3
+
+[profile.web.package.symphonia-bundle-mp3]
+opt-level = 3
+
+[profile.web-dev.package.purivox-dsp]
+opt-level = 3
+
+[profile.web-dev.package.rustfft]
+opt-level = 3
+
+[profile.web-dev.package.realfft]
+opt-level = 3
+
+[profile.web-dev.package.rubato]
+opt-level = 3
+
+[profile.web-dev.package.hound]
+opt-level = 3
+
+[profile.web-dev.package.num-complex]
+opt-level = 3
+
+[profile.web-dev.package.symphonia-core]
+opt-level = 3

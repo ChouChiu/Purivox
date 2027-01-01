@@ -606,3 +606,12 @@ impl From<DspPlaybackState> for PlaybackState {
         }
     }
 }
+
+/// Serialized DSP cancellation block dispatched to a browser Web Worker.
+#[derive(Debug, Clone, JsObject)]
+pub struct WorkerBlockRequest {
+    /// Unique correlation identifier passed back to `complete_web_worker_block`.
+    pub id: u32,
+    /// Little-endian binary cancel-block request payload (`PVB1`).
+    pub payload: Vec<u8>,
+}

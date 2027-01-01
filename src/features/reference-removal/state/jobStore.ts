@@ -12,6 +12,7 @@ import {
 	type WaveformPeaks,
 } from "../../../shared/audio/types";
 import { releaseWebVirtualFile } from "../../../shared/audio/webBridge";
+import { ensureWebWorkerPoolReady } from "../../../shared/audio/webWorkerPool";
 import { basename } from "../../../shared/format";
 import { t, translateKey } from "../../../shared/i18n";
 import { toast } from "../../../ui";
@@ -306,6 +307,9 @@ export async function runIsolate(): Promise<IsolationResult | null> {
 	startElapsedTimer();
 
 	try {
+		if (platform.os === "web") {
+			await ensureWebWorkerPoolReady();
+		}
 		const result = await purivoxNative.runIsolation(req, handle, (event) => {
 			if (seq !== jobSeq) return;
 			batch(() => {

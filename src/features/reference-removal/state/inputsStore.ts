@@ -14,6 +14,7 @@ import {
 	type WaveformPeaks,
 } from "../../../shared/audio/types";
 import {
+	computeWaveformFromCachedWebBuffer,
 	downloadWebVirtualFile,
 	registerPickedWebFile,
 	releaseWebVirtualFile,
@@ -304,6 +305,17 @@ export async function setStageFile(rawPath: string): Promise<void> {
 		}
 	} catch {
 		// Native probe unavailable or unsupported file; UI still shows filename.
+	}
+
+	if (platform.os === "web") {
+		const cachedPeaks = computeWaveformFromCachedWebBuffer(
+			path,
+			WAVEFORM_BUCKETS,
+		);
+		if (cachedPeaks) {
+			_stageWaveform.set(cachedPeaks);
+			return;
+		}
 	}
 
 	const waveHandle = createJobHandle();

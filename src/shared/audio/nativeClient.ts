@@ -24,6 +24,7 @@ import type {
 	TimelineClip,
 	TrackInfo,
 	WaveformPeaks,
+	WorkerBlockRequest,
 } from "./types";
 import { createWebAudioPlayer } from "./webAudioPlayer";
 
@@ -194,6 +195,41 @@ export const purivoxNative: PurivoxApi = {
 		return nativeFn(path);
 	},
 
+	virtualFileSize(path: string): number | null {
+		if (testAdapter?.purivox?.virtualFileSize) {
+			return testAdapter.purivox.virtualFileSize(path);
+		}
+		const nativeFn = (
+			Purivox as unknown as {
+				virtualFileSize?: (p: string) => number | null;
+			}
+		).virtualFileSize;
+		return nativeFn ? nativeFn(path) : null;
+	},
+
+	readVirtualFileChunk(
+		path: string,
+		offset: number,
+		length: number,
+	): Uint8Array {
+		if (testAdapter?.purivox?.readVirtualFileChunk) {
+			return testAdapter.purivox.readVirtualFileChunk(path, offset, length);
+		}
+		const nativeFn = (
+			Purivox as unknown as {
+				readVirtualFileChunk?: (
+					p: string,
+					off: number,
+					len: number,
+				) => Uint8Array;
+			}
+		).readVirtualFileChunk;
+		if (!nativeFn) {
+			throw new Error("readVirtualFileChunk is unavailable");
+		}
+		return nativeFn(path, offset, length);
+	},
+
 	removeVirtualFile(path: string): boolean {
 		if (testAdapter?.purivox?.removeVirtualFile) {
 			return testAdapter.purivox.removeVirtualFile(path);
@@ -204,6 +240,64 @@ export const purivoxNative: PurivoxApi = {
 			}
 		).removeVirtualFile;
 		return nativeFn ? nativeFn(path) : false;
+	},
+
+	setWebWorkerPool(
+		concurrency: number,
+		onDispatch: (request: WorkerBlockRequest) => void,
+	): void {
+		if (testAdapter?.purivox?.setWebWorkerPool) {
+			testAdapter.purivox.setWebWorkerPool(concurrency, onDispatch);
+			return;
+		}
+		const nativeFn = (
+			Purivox as unknown as {
+				setWebWorkerPool?: (
+					c: number,
+					cb: (req: WorkerBlockRequest) => void,
+				) => void;
+			}
+		).setWebWorkerPool;
+		nativeFn?.(concurrency, onDispatch);
+	},
+
+	clearWebWorkerPool(): void {
+		if (testAdapter?.purivox?.clearWebWorkerPool) {
+			testAdapter.purivox.clearWebWorkerPool();
+			return;
+		}
+		const nativeFn = (
+			Purivox as unknown as {
+				clearWebWorkerPool?: () => void;
+			}
+		).clearWebWorkerPool;
+		nativeFn?.();
+	},
+
+	completeWebWorkerBlock(id: number, result: Uint8Array): void {
+		if (testAdapter?.purivox?.completeWebWorkerBlock) {
+			testAdapter.purivox.completeWebWorkerBlock(id, result);
+			return;
+		}
+		const nativeFn = (
+			Purivox as unknown as {
+				completeWebWorkerBlock?: (jobId: number, bytes: Uint8Array) => void;
+			}
+		).completeWebWorkerBlock;
+		nativeFn?.(id, result);
+	},
+
+	failWebWorkerBlock(id: number, error: string): void {
+		if (testAdapter?.purivox?.failWebWorkerBlock) {
+			testAdapter.purivox.failWebWorkerBlock(id, error);
+			return;
+		}
+		const nativeFn = (
+			Purivox as unknown as {
+				failWebWorkerBlock?: (jobId: number, msg: string) => void;
+			}
+		).failWebWorkerBlock;
+		nativeFn?.(id, error);
 	},
 
 	validateJob(req: IsolationRequest): string | null {

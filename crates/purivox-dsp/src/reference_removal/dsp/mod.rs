@@ -7,7 +7,7 @@ pub mod stretch;
 pub mod transfer;
 
 pub use alignment::{align_audio, alignment_score};
-pub use cancel::{process_audio, process_audio_multi};
+pub use cancel::{cancel_block_wire, process_audio, process_audio_multi};
 pub use local_repeats::{LocalRepeat, find_local_repeats, fit_local_repeat};
 pub use rate::{RateEstimate, estimate_rate};
 pub use spectral::{

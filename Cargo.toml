@@ -6,6 +6,7 @@ members = [
 ]
 exclude = [
     "ext/purivox-native",
+    "crates/purivox-wasm-worker",
     ".nsh",
 ]
 
